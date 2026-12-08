@@ -1,11 +1,40 @@
 name: Publish to PyPI
 
 on:
+  push:
+    tags:
+      - "v*"
   release:
     types: [published]
   workflow_dispatch:
 
 jobs:
+  github-release:
+    name: Create GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ## lido-csm-mcp ${{ github.ref_name }}
+
+            Non-custodial 2-part MCP Server & CLI for **Lido Community Staking Module (`0x01` & `0x02` CSM v3)** on Ethereum Mainnet and Hoodi Testnet.
+
+            ### Highlights
+            - **Strict 2-Part Non-Custodial Boundary**: `--mode read-only` / `LIDO_CSM_MODE=read-only` physically removes all transaction builders; zero private keys anywhere in the codebase.
+            - **Full CSM v3 Parity**: Atomic Multicall3 snapshots for the 16-field `NodeOperator` struct (`usedPriorityQueue`), exact ETH wei `BondLockData.amount`, `isLockExpired`, and dynamic `QUEUE_LOWEST_PRIORITY()`.
+            - **Hardened IPFS Merkle Proof Verification**: HTTPS-only gateways (loopback allowed), redirect validation, 20 MiB cap, `tree[0] == FEE_DISTRIBUTOR.treeRoot()` check, and local OpenZeppelin double-keccak proof verification.
+            - **Live-Simulated Safe & Ledger TX Prep**: `depositETH` bond top-ups (with `+0.0001 ETH` stETH-rounding safety buffer), rebase-safe `UINT256_MAX` reward claims (`stETH` / `wstETH` / `unstETH`), and 2-step / EMP address handovers exported as Safe Transaction Builder v1.0 JSON + `cast send --ledger --chain`.
+            - **Zero-Mock Test Suite**: 123 tests against live Ethereum Mainnet, Hoodi Testnet, live IPFS, and local TCP fault servers (enforced by AST zero-mock & zero-private-key audits).
+
   build-and-publish:
     name: Build and publish to PyPI
     runs-on: ubuntu-latest
