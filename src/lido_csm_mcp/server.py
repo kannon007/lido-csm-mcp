@@ -17,13 +17,15 @@ if TYPE_CHECKING:
 try:
     from mcp.server.mcpserver import MCPServer
 except ImportError:  # pragma: no cover - mcp 1.x fallback
-    from mcp.server.fastmcp import FastMCP as MCPServer
+    from mcp.server.fastmcp import FastMCP as MCPServer  # type: ignore[attr-defined,no-redef]
 
-READ_ONLY_ANNOTATIONS = ToolAnnotations(
-    readOnlyHint=True,
-    destructiveHint=False,
-    idempotentHint=True,
-    openWorldHint=True,
+READ_ONLY_ANNOTATIONS = ToolAnnotations.model_validate(
+    {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    }
 )
 
 VALID_MODES: tuple[str, ...] = ("read-only", "full")

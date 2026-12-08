@@ -6,7 +6,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 from eth_abi import decode as abi_decode
 from web3 import Web3
@@ -209,7 +209,9 @@ def _multicall_chunked(
             (Web3.to_checksum_address(target), True, bytes(calldata)) for target, calldata in batch
         ]
         try:
-            raw_results = mc.functions.aggregate3(payload).call(block_identifier=block_identifier)
+            raw_results = mc.functions.aggregate3(payload).call(
+                block_identifier=cast(Any, block_identifier)
+            )
             results.extend((bool(ok), bytes(ret)) for ok, ret in raw_results)
             offset += len(batch)
         except Exception as exc:
@@ -326,14 +328,20 @@ class CSMClient:
 
     def _bind_contracts(self, w3: Web3) -> dict[str, Any]:
         return {
-            "csm": w3.eth.contract(address=self._addresses["csm"], abi=CSM_ABI),
+            "csm": w3.eth.contract(
+                address=Web3.to_checksum_address(self._addresses["csm"]), abi=CSM_ABI
+            ),
             "accounting": w3.eth.contract(
-                address=self._addresses["accounting"], abi=ACCOUNTING_ABI
+                address=Web3.to_checksum_address(self._addresses["accounting"]),
+                abi=ACCOUNTING_ABI,
             ),
             "fee_distributor": w3.eth.contract(
-                address=self._addresses["fee_distributor"], abi=FEE_DISTRIBUTOR_ABI
+                address=Web3.to_checksum_address(self._addresses["fee_distributor"]),
+                abi=FEE_DISTRIBUTOR_ABI,
             ),
-            "steth": w3.eth.contract(address=self._addresses["steth"], abi=STETH_ABI),
+            "steth": w3.eth.contract(
+                address=Web3.to_checksum_address(self._addresses["steth"]), abi=STETH_ABI
+            ),
         }
 
     def _connect(self, exclude: set[str] | None = None) -> Web3:
@@ -371,7 +379,7 @@ class CSMClient:
                 self._contracts = self._bind_contracts(w3)
                 return w3, self._contracts
 
-            csm = w3.eth.contract(address=self.csm_address, abi=CSM_ABI)
+            csm = w3.eth.contract(address=Web3.to_checksum_address(self.csm_address), abi=CSM_ABI)
             accounting_addr = Web3.to_checksum_address(csm.functions.ACCOUNTING().call())
             fee_dist_addr = Web3.to_checksum_address(csm.functions.FEE_DISTRIBUTOR().call())
             params_addr = Web3.to_checksum_address(csm.functions.PARAMETERS_REGISTRY().call())
@@ -381,7 +389,7 @@ class CSMClient:
                 )
             except Exception as exc:
                 if _is_contract_revert(exc):
-                    exit_penalties_addr = ZERO_ADDRESS
+                    exit_penalties_addr = Web3.to_checksum_address(ZERO_ADDRESS)
                 else:
                     raise
             steth_addr = Web3.to_checksum_address(csm.functions.STETH().call())
@@ -436,8 +444,14 @@ class CSMClient:
 
         def _exec(w3: Web3, _contracts: dict[str, Any]) -> bytes:
             if state_override is not None:
-                return bytes(w3.eth.call(tx_params, block_identifier, state_override))
-            return bytes(w3.eth.call(tx_params, block_identifier))
+                return bytes(
+                    w3.eth.call(
+                        cast(Any, tx_params),
+                        cast(Any, block_identifier),
+                        cast(Any, state_override),
+                    )
+                )
+            return bytes(w3.eth.call(cast(Any, tx_params), cast(Any, block_identifier)))
 
         return self._call_with_failover(_exec)
 

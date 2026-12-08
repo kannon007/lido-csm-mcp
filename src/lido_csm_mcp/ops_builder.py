@@ -12,6 +12,9 @@ from typing import TYPE_CHECKING, Any
 
 from web3 import Web3
 
+if TYPE_CHECKING:
+    from eth_typing import ChecksumAddress
+
 from .abi import (
     ACCOUNTING_WRITE_ABI,
     CSM_WRITE_ABI,
@@ -49,7 +52,7 @@ def _validate_positive_int(value: int, label: str) -> int:
     return value
 
 
-def _validate_checksum_address(address: str, label: str = "address") -> str:
+def _validate_checksum_address(address: str, label: str = "address") -> ChecksumAddress:
     if not isinstance(address, str) or not Web3.is_address(address):
         raise ValueError(f"Invalid Ethereum {label}: {address!r}")
     return Web3.to_checksum_address(address)
