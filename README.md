@@ -3,6 +3,7 @@
 **Ask your AI agent to monitor Lido `0x01` & `0x02` CSM v3 validators, verify IPFS reward proofs, and prepare live-simulated Safe / Ledger transactions — with 100% zero private keys.**
 
 [![CI](https://github.com/kannon007/lido-csm-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/kannon007/lido-csm-mcp/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/lido-csm-mcp?style=flat-square&color=00A3FF)](https://pypi.org/project/lido-csm-mcp/)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Lido CSM v3](https://img.shields.io/badge/Lido%20CSM%20v3-0x01%20%26%200x02-00A3FF?style=flat-square)
 ![Zero Custody](https://img.shields.io/badge/custody-zero%20private%20keys-2EA043?style=flat-square)
@@ -85,10 +86,21 @@ Running Lido Community Staking Module validators across both **`0x01 CSM`** and 
 ### 1. Install
 
 ```bash
+pip install lido-csm-mcp
+# or zero-install via uvx:
+uvx lido-csm-mcp --mode read-only --cli summary --module 0x02
+```
+
+<details>
+<summary>Or install from source</summary>
+
+```bash
 git clone https://github.com/kannon007/lido-csm-mcp.git
 cd lido-csm-mcp
 pip install -e .
 ```
+
+</details>
 
 ### 2. Connect to Claude Desktop / Cursor / Codex
 
