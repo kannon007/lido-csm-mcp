@@ -18,10 +18,14 @@ from lido_csm_mcp.abi import (
     CSM_MODULES,
     DEFAULT_RPCS,
     FEE_DISTRIBUTOR_ABI,
+    LIDO_LOCATOR_ABI,
     MULTICALL3_ABI,
     MULTICALL3_ADDRESS,
     NODE_OPERATOR_ABI_TYPES,
+    STAKING_MODULE_STATUS,
+    STAKING_ROUTER_ABI,
     STETH_ABI,
+    WITHDRAWAL_QUEUE_ABI,
     ZERO_ADDRESS,
     encode_contract_call,
     parse_node_operator_tuple,
@@ -1247,3 +1251,227 @@ class CSMClient:
         if single_leaf_unsupported_onchain:
             result["single_leaf_unsupported_onchain"] = True
         return result
+
+    def diagnose_deposit_queue(self, node_operator_id: int | None = None) -> dict[str, Any]:
+        """Diagnose why CSM validator keys are waiting for deposits.
+
+        Auto-discovers ``LidoLocator``, ``StakingRouter``, and ``WithdrawalQueue``
+        via ``STETH.getLidoLocator()`` (zero hardcoded network addresses), reads
+        Lido's buffered ETH vs. unfinalized Withdrawal Queue, inspects all
+        StakingRouter modules, and optionally overlays operator-level queue state.
+        """
+        op_id: int | None = None
+        if node_operator_id is not None:
+            op_id = _validate_non_negative_int(node_operator_id, "node_operator_id")
+
+        def _fetch(w3: Web3, contracts: dict[str, Any]) -> dict[str, Any]:
+            block_num = int(w3.eth.block_number)
+            steth = contracts["steth"]
+            csm_addr_lower = self.csm_address.lower()
+
+            locator_addr = Web3.to_checksum_address(
+                steth.functions.getLidoLocator().call(block_identifier=block_num)
+            )
+            buffered_wei = int(steth.functions.getBufferedEther().call(block_identifier=block_num))
+            depositable_wei = int(
+                steth.functions.getDepositableEther().call(block_identifier=block_num)
+            )
+
+            locator = w3.eth.contract(address=locator_addr, abi=LIDO_LOCATOR_ABI)
+            sr_addr = Web3.to_checksum_address(
+                locator.functions.stakingRouter().call(block_identifier=block_num)
+            )
+            wq_addr = Web3.to_checksum_address(
+                locator.functions.withdrawalQueue().call(block_identifier=block_num)
+            )
+
+            wq = w3.eth.contract(address=wq_addr, abi=WITHDRAWAL_QUEUE_ABI)
+            unfinalized_wq_wei = int(
+                wq.functions.unfinalizedStETH().call(block_identifier=block_num)
+            )
+
+            sr = w3.eth.contract(address=sr_addr, abi=STAKING_ROUTER_ABI)
+            raw_modules = sr.functions.getStakingModules().call(block_identifier=block_num)
+
+            modules_list: list[dict[str, Any]] = []
+            total_active_validators = 0
+            for raw in raw_modules:
+                mod_id = int(raw[0])
+                mod_addr = Web3.to_checksum_address(raw[1])
+                share_limit_bp = int(raw[4])
+                status_code = int(raw[5])
+                mod_name = str(raw[6])
+                exited, deposited, mod_depositable = sr.functions.getStakingModuleSummary(
+                    mod_id
+                ).call(block_identifier=block_num)
+                active_val = max(0, int(deposited) - int(exited))
+                total_active_validators += active_val
+                modules_list.append(
+                    {
+                        "id": mod_id,
+                        "name": mod_name,
+                        "address": mod_addr,
+                        "status": STAKING_MODULE_STATUS.get(status_code, f"UNKNOWN({status_code})"),
+                        "stake_share_limit_pct": round(share_limit_bp / 100.0, 2),
+                        "active_validators": active_val,
+                        "depositable_validators": int(mod_depositable),
+                        "is_target_module": mod_addr.lower() == csm_addr_lower,
+                    }
+                )
+
+            target_mod: dict[str, Any] | None = None
+            for m in modules_list:
+                share_pct = (
+                    round((m["active_validators"] / total_active_validators) * 100.0, 4)
+                    if total_active_validators > 0
+                    else 0.0
+                )
+                m["active_share_pct"] = share_pct
+                if m["is_target_module"]:
+                    target_mod = m
+
+            return {
+                "block_number": block_num,
+                "contracts": {
+                    "csm": self.csm_address,
+                    "steth": self._addresses["steth"],
+                    "lido_locator": locator_addr,
+                    "staking_router": sr_addr,
+                    "withdrawal_queue": wq_addr,
+                },
+                "protocol_buffer": {
+                    "buffered_eth": wei_to_eth(buffered_wei),
+                    "buffered_wei": str(buffered_wei),
+                    "depositable_eth": wei_to_eth(depositable_wei),
+                    "depositable_wei": str(depositable_wei),
+                    "unfinalized_withdrawal_queue_eth": wei_to_eth(unfinalized_wq_wei),
+                    "unfinalized_withdrawal_queue_wei": str(unfinalized_wq_wei),
+                    "net_buffer_after_wq_eth": wei_to_eth(buffered_wei - unfinalized_wq_wei),
+                },
+                "staking_router_modules": modules_list,
+                "target_module": target_mod,
+                "_raw": {
+                    "buffered_wei": buffered_wei,
+                    "depositable_wei": depositable_wei,
+                    "unfinalized_wq_wei": unfinalized_wq_wei,
+                },
+            }
+
+        data = self._call_with_failover(_fetch)
+        operator_summary: dict[str, Any] | None = None
+        if op_id is not None:
+            health = self.get_node_operator_health(op_id)
+            operator_summary = {
+                "node_operator_id": op_id,
+                "health_status": health["health"]["status"],
+                "enqueued_keys": health["keys"]["enqueued"],
+                "depositable_keys": health["keys"]["depositable"],
+                "unbonded_keys": health["keys"]["unbonded"],
+                "used_priority_queue": health["keys"]["used_priority_queue"],
+                "bond_excess_or_deficit_wei": health["bond"]["excess_or_deficit_wei"],
+            }
+
+        raw = data.pop("_raw")
+        diagnosis = classify_deposit_queue_diagnosis(
+            buffered_wei=raw["buffered_wei"],
+            depositable_wei=raw["depositable_wei"],
+            unfinalized_wq_wei=raw["unfinalized_wq_wei"],
+            target_module=data["target_module"],
+            operator_summary=operator_summary,
+        )
+
+        result: dict[str, Any] = {
+            "module": self._module_id(),
+            "chain_id": self.chain_id,
+            "block_number": data["block_number"],
+            "contracts": data["contracts"],
+            "protocol_buffer": data["protocol_buffer"],
+            "target_module": data["target_module"],
+            "staking_router_modules": data["staking_router_modules"],
+            "diagnosis": diagnosis,
+        }
+        if operator_summary is not None:
+            result["operator"] = operator_summary
+        return result
+
+
+def classify_deposit_queue_diagnosis(
+    *,
+    buffered_wei: int,
+    depositable_wei: int,
+    unfinalized_wq_wei: int,
+    target_module: dict[str, Any] | None,
+    operator_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Classify why CSM validator keys are waiting for deposits from on-chain facts."""
+    reasons: list[str] = []
+    codes: list[str] = []
+
+    if depositable_wei == 0 and unfinalized_wq_wei > buffered_wei:
+        codes.append("WITHDRAWAL_QUEUE_ABSORBING_BUFFER")
+        reasons.append(
+            f"Lido Withdrawal Queue ({wei_to_eth(unfinalized_wq_wei):,.2f} ETH unfinalized) "
+            f"exceeds protocol buffer ({wei_to_eth(buffered_wei):,.2f} ETH), leaving "
+            "0.00 ETH depositable across all modules."
+        )
+    elif depositable_wei < 32 * 10**18:
+        codes.append("INSUFFICIENT_DEPOSITABLE_ETHER")
+        reasons.append(
+            f"Protocol depositable ETH ({wei_to_eth(depositable_wei):,.2f} ETH) is below "
+            "32 ETH required for a new validator deposit."
+        )
+
+    if target_module is not None:
+        if target_module.get("status") != "ACTIVE":
+            codes.append("MODULE_NOT_ACTIVE")
+            reasons.append(
+                f"Target StakingRouter module '{target_module.get('name')}' status is "
+                f"{target_module.get('status')} (not ACTIVE)."
+            )
+        limit_pct = float(target_module.get("stake_share_limit_pct", 0.0))
+        active_pct = float(target_module.get("active_share_pct", 0.0))
+        if limit_pct <= 0.0 or active_pct >= limit_pct:
+            codes.append("MODULE_AT_SHARE_LIMIT")
+            reasons.append(
+                f"Target module active share ({active_pct:.2f}%) is at/above its "
+                f"StakingRouter share limit ({limit_pct:.2f}%)."
+            )
+        if int(target_module.get("depositable_validators", 0)) == 0:
+            codes.append("NO_DEPOSITABLE_KEYS_IN_MODULE")
+            reasons.append(
+                f"Target module '{target_module.get('name')}' currently reports 0 "
+                "depositable validator keys in StakingRouter."
+            )
+
+    if operator_summary is not None:
+        deficit_wei = int(operator_summary.get("bond_excess_or_deficit_wei", "0"))
+        if deficit_wei < 0 or int(operator_summary.get("unbonded_keys", 0)) > 0:
+            codes.append("OPERATOR_BOND_DEFICIT_OR_UNBONDED")
+            reasons.append(
+                f"Operator #{operator_summary['node_operator_id']} has a bond deficit "
+                f"or {operator_summary.get('unbonded_keys', 0)} unbonded key(s) blocking deposits."
+            )
+        elif int(operator_summary.get("depositable_keys", 0)) == 0:
+            codes.append("OPERATOR_NO_DEPOSITABLE_KEYS")
+            reasons.append(
+                f"Operator #{operator_summary['node_operator_id']} currently has 0 "
+                "depositable keys queued."
+            )
+
+    status = "BLOCKED_OR_WAITING" if codes else "READY_FOR_DEPOSITS"
+    if not reasons:
+        reasons.append(
+            f"Protocol has {wei_to_eth(depositable_wei):,.2f} ETH depositable and target "
+            "module is ACTIVE below its StakingRouter share limit."
+        )
+
+    return {
+        "status": status,
+        "codes": codes,
+        "reasons": reasons,
+        "offchain_note": (
+            "On-chain state only: temporary module-by-module routing priority "
+            "(e.g., Depositor Bot ordering across 0x01, CMv2, and 0x02) is managed "
+            "off-chain by the Lido Depositor Bot and announced in #cs-announcements."
+        ),
+    }

@@ -182,6 +182,20 @@ def create_mcp_server(mode: str | None = None) -> MCPServer:
         """Fetch and verify the IPFS Merkle proof and compute net claimable rewards/bond."""
         return get_client(module).get_unclaimed_rewards_proof(node_operator_id)
 
+    @server.tool(annotations=READ_ONLY_ANNOTATIONS)
+    def diagnose_deposit_queue(
+        module: str = "0x02",
+        node_operator_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Diagnose why CSM validator keys are waiting for deposits.
+
+        Reads Lido buffered ETH, WithdrawalQueue unfinalized stETH, StakingRouter
+        module shares/caps across all modules, and optional operator queue state.
+        """
+        return get_client(module).diagnose_deposit_queue(
+            node_operator_id=node_operator_id,
+        )
+
     if effective_mode == "full":
 
         @server.tool(annotations=READ_ONLY_ANNOTATIONS)

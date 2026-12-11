@@ -22,6 +22,7 @@ PART1_TOOLS = {
     "find_node_operators_by_address",
     "scan_at_risk_operators",
     "get_unclaimed_rewards_proof",
+    "diagnose_deposit_queue",
 }
 
 PART2_TOOLS = {

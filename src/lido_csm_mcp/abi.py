@@ -337,6 +337,100 @@ STETH_ABI: list[dict[str, Any]] = [
         "inputs": [{"type": "uint256"}],
         "outputs": [{"type": "uint256"}],
     },
+    {
+        "name": "getLidoLocator",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"type": "address"}],
+    },
+    {
+        "name": "getBufferedEther",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"type": "uint256"}],
+    },
+    {
+        "name": "getDepositableEther",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"type": "uint256"}],
+    },
+]
+
+LIDO_LOCATOR_ABI: list[dict[str, Any]] = [
+    {
+        "name": "stakingRouter",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"type": "address"}],
+    },
+    {
+        "name": "withdrawalQueue",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"type": "address"}],
+    },
+]
+
+WITHDRAWAL_QUEUE_ABI: list[dict[str, Any]] = [
+    {
+        "name": "unfinalizedStETH",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"type": "uint256"}],
+    },
+]
+
+STAKING_MODULE_STATUS: dict[int, str] = {
+    0: "ACTIVE",
+    1: "DEPOSITS_PAUSED",
+    2: "STOPPED",
+}
+
+STAKING_ROUTER_ABI: list[dict[str, Any]] = [
+    {
+        "name": "getStakingModules",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [
+            {
+                "type": "tuple[]",
+                "components": [
+                    {"name": "id", "type": "uint24"},
+                    {"name": "stakingModuleAddress", "type": "address"},
+                    {"name": "stakingModuleFee", "type": "uint16"},
+                    {"name": "treasuryFee", "type": "uint16"},
+                    {"name": "stakeShareLimit", "type": "uint16"},
+                    {"name": "status", "type": "uint8"},
+                    {"name": "name", "type": "string"},
+                    {"name": "lastDepositAt", "type": "uint64"},
+                    {"name": "lastDepositBlock", "type": "uint256"},
+                    {"name": "exitedValidatorsCount", "type": "uint256"},
+                    {"name": "priorityExitShareThreshold", "type": "uint16"},
+                    {"name": "maxDepositsPerBlock", "type": "uint64"},
+                    {"name": "minDepositBlockDistance", "type": "uint64"},
+                ],
+            }
+        ],
+    },
+    {
+        "name": "getStakingModuleSummary",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [{"type": "uint256"}],
+        "outputs": [
+            {"name": "totalExitedValidators", "type": "uint256"},
+            {"name": "totalDepositedValidators", "type": "uint256"},
+            {"name": "depositableValidatorsCount", "type": "uint256"},
+        ],
+    },
 ]
 
 MULTICALL3_ABI: list[dict[str, Any]] = [

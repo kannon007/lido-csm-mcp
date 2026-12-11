@@ -11,7 +11,11 @@ from web3 import Web3
 from web3.exceptions import ContractLogicError
 
 from lido_csm_mcp.abi import CSM_MODULES, ZERO_ADDRESS, wei_to_eth
-from lido_csm_mcp.client import CSMClient, classify_operator_health
+from lido_csm_mcp.client import (
+    CSMClient,
+    classify_deposit_queue_diagnosis,
+    classify_operator_health,
+)
 from tests.conftest import (
     MAINNET_RPC_PRIMARY,
     start_local_http_server,
@@ -106,6 +110,74 @@ class TestClassifyOperatorHealthPure:
         )
         assert expired["status"] == "WARNING"
         assert any("Expired locked bond" in a for a in expired["alerts"])
+
+
+class TestClassifyDepositQueueDiagnosisPure:
+    """Pure deterministic unit tests for classify_deposit_queue_diagnosis()."""
+
+    def test_withdrawal_queue_absorbing_buffer(self) -> None:
+        diag = classify_deposit_queue_diagnosis(
+            buffered_wei=1_300 * 10**18,
+            depositable_wei=0,
+            unfinalized_wq_wei=300_000 * 10**18,
+            target_module={
+                "name": "Community Staking 0x02",
+                "status": "ACTIVE",
+                "stake_share_limit_pct": 0.5,
+                "active_share_pct": 0.02,
+                "depositable_validators": 0,
+            },
+        )
+        assert diag["status"] == "BLOCKED_OR_WAITING"
+        assert "WITHDRAWAL_QUEUE_ABSORBING_BUFFER" in diag["codes"]
+        assert "NO_DEPOSITABLE_KEYS_IN_MODULE" in diag["codes"]
+        assert "offchain_note" in diag
+
+    def test_module_paused_and_share_limit_and_operator_deficit(self) -> None:
+        diag = classify_deposit_queue_diagnosis(
+            buffered_wei=100 * 10**18,
+            depositable_wei=100 * 10**18,
+            unfinalized_wq_wei=0,
+            target_module={
+                "name": "Community Staking",
+                "status": "DEPOSITS_PAUSED",
+                "stake_share_limit_pct": 9.0,
+                "active_share_pct": 9.5,
+                "depositable_validators": 10,
+            },
+            operator_summary={
+                "node_operator_id": 34,
+                "bond_excess_or_deficit_wei": "-1000",
+                "unbonded_keys": 1,
+                "depositable_keys": 0,
+            },
+        )
+        assert diag["status"] == "BLOCKED_OR_WAITING"
+        assert "MODULE_NOT_ACTIVE" in diag["codes"]
+        assert "MODULE_AT_SHARE_LIMIT" in diag["codes"]
+        assert "OPERATOR_BOND_DEFICIT_OR_UNBONDED" in diag["codes"]
+
+    def test_ready_for_deposits(self) -> None:
+        diag = classify_deposit_queue_diagnosis(
+            buffered_wei=18_000 * 10**18,
+            depositable_wei=18_000 * 10**18,
+            unfinalized_wq_wei=0,
+            target_module={
+                "name": "Community Staking 0x02",
+                "status": "ACTIVE",
+                "stake_share_limit_pct": 8.0,
+                "active_share_pct": 1.0,
+                "depositable_validators": 5,
+            },
+            operator_summary={
+                "node_operator_id": 0,
+                "bond_excess_or_deficit_wei": "0",
+                "unbonded_keys": 0,
+                "depositable_keys": 2,
+            },
+        )
+        assert diag["status"] == "READY_FOR_DEPOSITS"
+        assert diag["codes"] == []
 
 
 class TestClientConfigAndValidation:
@@ -257,6 +329,32 @@ class TestLiveMainnetAndHoodiClient:
         est_hoodi = hoodi_0x01_client.estimate_next_keys_bond(0, additional_keys=1)
         assert est_hoodi["chain_id"] == 560048
         assert int(est_hoodi["required_additional_bond_wei"]) >= 0
+
+    @pytest.mark.mainnet
+    @pytest.mark.testnet
+    def test_live_diagnose_deposit_queue_mainnet_and_hoodi(
+        self,
+        mainnet_0x02_client: CSMClient,
+        hoodi_0x01_client: CSMClient,
+    ) -> None:
+        diag_main = mainnet_0x02_client.diagnose_deposit_queue(node_operator_id=0)
+        assert diag_main["chain_id"] == 1
+        assert diag_main["module"] == "0x02"
+        assert diag_main["contracts"]["lido_locator"].startswith("0x")
+        assert diag_main["contracts"]["staking_router"].startswith("0x")
+        assert diag_main["contracts"]["withdrawal_queue"].startswith("0x")
+        assert diag_main["target_module"] is not None
+        assert diag_main["target_module"]["is_target_module"] is True
+        assert len(diag_main["staking_router_modules"]) >= 4
+        assert diag_main["diagnosis"]["status"] in ("READY_FOR_DEPOSITS", "BLOCKED_OR_WAITING")
+        assert "offchain_note" in diag_main["diagnosis"]
+        assert diag_main["operator"]["node_operator_id"] == 0
+
+        diag_hoodi = hoodi_0x01_client.diagnose_deposit_queue()
+        assert diag_hoodi["chain_id"] == 560048
+        assert diag_hoodi["target_module"] is not None
+        assert "operator" not in diag_hoodi
+        assert int(diag_hoodi["protocol_buffer"]["buffered_wei"]) >= 0
 
     @pytest.mark.mainnet
     def test_live_find_node_operators_by_address_and_pagination(

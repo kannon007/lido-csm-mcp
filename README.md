@@ -7,7 +7,7 @@
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
 ![Lido CSM v3](https://img.shields.io/badge/Lido%20CSM%20v3-0x01%20%26%200x02-00A3FF?style=flat-square)
 ![Zero Custody](https://img.shields.io/badge/custody-zero%20private%20keys-2EA043?style=flat-square)
-![Zero-Mock Tests](https://img.shields.io/badge/tests-123%20zero--mock%20live-2EA043?style=flat-square)
+![Zero-Mock Tests](https://img.shields.io/badge/tests-127%20zero--mock%20live-2EA043?style=flat-square)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
 
 <p align="center">
@@ -127,6 +127,7 @@ Start in **`--mode read-only`** for pure monitoring (recommended), or switch to 
 ```bash
 # Part 1 — Read-Only Diagnostics (Mainnet 0x01 & 0x02 CSM v3)
 lido-csm-mcp --mode read-only --cli summary --module 0x02
+lido-csm-mcp --mode read-only --cli queue-diag --module 0x02
 lido-csm-mcp --mode read-only --cli operator 34
 lido-csm-mcp --mode read-only --cli rewards 0
 lido-csm-mcp --mode read-only --cli at-risk --start-id 0 --max-scan 100
@@ -165,6 +166,7 @@ Deep dive: [SECURITY.md](SECURITY.md) · [docs/architecture.md](docs/architectur
 | `find_node_operators_by_address` | `address`, `max_scan=700`, `start_id=0`, `module="0x01"` | `find <address>` | Paginated Multicall3 lookup of all Node Operator IDs linked to a manager, reward, or proposed address. |
 | `scan_at_risk_operators` | `limit=20`, `max_scan=200`, `start_id=0`, `module="0x01"` | `at-risk` | Paginated Multicall3 risk scan surfacing `ACTION_REQUIRED` and `WARNING` operators with explicit failed-ID reporting. |
 | `get_unclaimed_rewards_proof` | `node_operator_id`, `module="0x01"` | `rewards <id>` | Fetches & locally verifies the IPFS Merkle proof against on-chain `treeRoot()` and computes net claimable stETH/wstETH. |
+| `diagnose_deposit_queue` | `module="0x02"`, `node_operator_id=None` | `queue-diag [id]` | Auto-discovers `LidoLocator`, `StakingRouter`, and `WithdrawalQueue` to explain why keys are waiting (buffered vs. unfinalized WQ ETH, module share limits, and optional operator queue state). |
 
 ### Part 2 — Non-Custodial Ops Builders (`--mode full` only)
 
@@ -178,7 +180,7 @@ Deep dive: [SECURITY.md](SECURITY.md) · [docs/architecture.md](docs/architectur
 
 ## Verification — 100% Zero-Mock Real Test Suite
 
-All **123 tests** are **100% zero-mock** (enforced by an AST audit in `tests/test_security_and_mcp.py` that forbids `unittest.mock`, `MagicMock`, `patch`, and `monkeypatch.setattr`):
+All **127 tests** are **100% zero-mock** (enforced by an AST audit in `tests/test_security_and_mcp.py` that forbids `unittest.mock`, `MagicMock`, `patch`, and `monkeypatch.setattr`):
 
 - **Live Ethereum Mainnet (`0x01` & `0x02`) + Hoodi Testnet (`chain_id = 560048`)** read-only integration & `eth_call` simulations
 - **Live IPFS** Merkle tree fetch + local double-keccak + on-chain `treeRoot()` verification

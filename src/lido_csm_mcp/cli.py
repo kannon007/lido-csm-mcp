@@ -24,6 +24,7 @@ CLI_COMMANDS: tuple[str, ...] = (
     "find",
     "at-risk",
     "rewards",
+    "queue-diag",
     "prep-topup",
     "prep-claim",
     "prep-handover",
@@ -181,6 +182,10 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
             "node_operator_id",
         )
         return client.get_unclaimed_rewards_proof(op_id)
+
+    if args.cli == "queue-diag":
+        op_id_opt = _parse_int_param(params[0], "node_operator_id") if len(params) > 0 else None
+        return client.diagnose_deposit_queue(node_operator_id=op_id_opt)
 
     if args.cli == "prep-topup":
         from .ops_builder import CSMOpsBuilder
