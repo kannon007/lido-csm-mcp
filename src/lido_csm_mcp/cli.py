@@ -8,6 +8,7 @@ import sys
 import warnings
 from typing import Any
 
+from .security import parse_allowed_operator_ids
 from .server import (
     configure_stderr_logging,
     create_mcp_server,
@@ -37,8 +38,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="lido-csm-mcp",
         description=(
             "Non-custodial MCP Server & CLI for Lido Community Staking Module "
-            "(CSM v3: 0x01 & 0x02). Starts an MCP stdio server by default, or "
-            "executes a one-shot JSON command when --cli is provided."
+            "(CSM v3: 0x01 & 0x02). Starts an MCP stdio server by default (fail-closed "
+            "'read-only' mode), or executes a one-shot JSON command when --cli is provided."
         ),
     )
     parser.add_argument(
@@ -47,7 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Execution mode ('read-only' disables Part 2 tx builders; "
-            "defaults to LIDO_CSM_MODE or 'full')."
+            "defaults to LIDO_CSM_MODE or 'read-only')."
         ),
     )
     parser.add_argument(
@@ -56,6 +57,14 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "CSM module alias ('0x01', '0x02') or contract address "
             "(defaults to LIDO_CSM_ADDRESS or '0x01')."
+        ),
+    )
+    parser.add_argument(
+        "--allowed-operators",
+        default=None,
+        help=(
+            "Optional comma-separated allowlist of permitted Node Operator IDs for Part 2 "
+            "transaction builders (overrides LIDO_CSM_OPERATOR_IDS)."
         ),
     )
     parser.add_argument(
@@ -122,9 +131,21 @@ def _require_param(params: list[str], index: int, name: str, cmd: str) -> str:
     return params[index].strip()
 
 
+def _reject_extra_params(params: list[str], max_count: int, cmd: str) -> None:
+    if len(params) > max_count:
+        extra = " ".join(params[max_count:])
+        raise SystemExit(
+            f"Error: --cli {cmd} accepts at most {max_count} positional parameter(s); "
+            f"unexpected extra argument(s): {extra!r}."
+        )
+
+
 def _parse_int_param(raw: str, name: str) -> int:
+    cleaned = raw.strip()
+    if not cleaned or not cleaned.isascii():
+        raise SystemExit(f"Error: parameter '{name}' must be an ASCII integer, got {raw!r}.")
     try:
-        return int(raw)
+        return int(cleaned)
     except ValueError as exc:
         raise SystemExit(f"Error: parameter '{name}' must be an integer, got {raw!r}.") from exc
 
@@ -133,15 +154,21 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
     """Execute a single ``--cli`` command and return its JSON-serializable dict."""
     mode = resolve_mode(args.mode)
     if mode == "read-only" and args.cli in PART2_CLI_COMMANDS:
-        raise SystemExit(f"Error: Part 2 command '{args.cli}' is disabled in --mode read-only.")
+        raise SystemExit(
+            f"Error: Part 2 command '{args.cli}' is disabled in read-only mode "
+            "(pass --mode full or set LIDO_CSM_MODE=full to enable)."
+        )
 
+    allowed_ids = parse_allowed_operator_ids(args.allowed_operators)
     client = get_client(args.module)
     params: list[str] = list(args.params or [])
 
     if args.cli == "summary":
+        _reject_extra_params(params, 0, "summary")
         return client.get_csm_module_summary()
 
     if args.cli == "operator":
+        _reject_extra_params(params, 1, "operator")
         op_id = _parse_int_param(
             _require_param(params, 0, "node_operator_id", "operator"),
             "node_operator_id",
@@ -149,6 +176,7 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
         return client.get_node_operator_health(op_id)
 
     if args.cli == "bond":
+        _reject_extra_params(params, 2, "bond")
         op_id = _parse_int_param(
             _require_param(params, 0, "node_operator_id", "bond"),
             "node_operator_id",
@@ -160,6 +188,7 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
         )
 
     if args.cli == "find":
+        _reject_extra_params(params, 1, "find")
         address = _require_param(params, 0, "address", "find")
         max_scan = args.max_scan if args.max_scan is not None else 700
         return client.find_node_operators_by_address(
@@ -169,6 +198,7 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
         )
 
     if args.cli == "at-risk":
+        _reject_extra_params(params, 0, "at-risk")
         max_scan = args.max_scan if args.max_scan is not None else 200
         return client.scan_at_risk_operators(
             limit=args.limit,
@@ -177,6 +207,7 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
         )
 
     if args.cli == "rewards":
+        _reject_extra_params(params, 1, "rewards")
         op_id = _parse_int_param(
             _require_param(params, 0, "node_operator_id", "rewards"),
             "node_operator_id",
@@ -184,18 +215,20 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
         return client.get_unclaimed_rewards_proof(op_id)
 
     if args.cli == "queue-diag":
+        _reject_extra_params(params, 1, "queue-diag")
         op_id_opt = _parse_int_param(params[0], "node_operator_id") if len(params) > 0 else None
         return client.diagnose_deposit_queue(node_operator_id=op_id_opt)
 
     if args.cli == "prep-topup":
         from .ops_builder import CSMOpsBuilder
 
+        _reject_extra_params(params, 2, "prep-topup")
         op_id = _parse_int_param(
             _require_param(params, 0, "node_operator_id", "prep-topup"),
             "node_operator_id",
         )
         amount_eth: str | None = params[1] if len(params) > 1 else None
-        return CSMOpsBuilder(client).prepare_bond_topup_tx(
+        return CSMOpsBuilder(client, allowed_operator_ids=allowed_ids).prepare_bond_topup_tx(
             node_operator_id=op_id,
             amount_eth=amount_eth,
         )
@@ -203,12 +236,13 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
     if args.cli == "prep-claim":
         from .ops_builder import CSMOpsBuilder
 
+        _reject_extra_params(params, 2, "prep-claim")
         op_id = _parse_int_param(
             _require_param(params, 0, "node_operator_id", "prep-claim"),
             "node_operator_id",
         )
         amount: str | None = params[1] if len(params) > 1 else None
-        return CSMOpsBuilder(client).prepare_claim_rewards_tx(
+        return CSMOpsBuilder(client, allowed_operator_ids=allowed_ids).prepare_claim_rewards_tx(
             node_operator_id=op_id,
             amount=amount,
             asset=args.asset,
@@ -217,6 +251,12 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
     if args.cli == "prep-handover":
         from .ops_builder import CSMOpsBuilder
 
+        if args.proposed_address is not None and len(params) > 1:
+            raise SystemExit(
+                "Error: --cli prep-handover cannot combine --proposed-address with a second "
+                "positional argument."
+            )
+        _reject_extra_params(params, 2, "prep-handover")
         op_id = _parse_int_param(
             _require_param(params, 0, "node_operator_id", "prep-handover"),
             "node_operator_id",
@@ -226,11 +266,12 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
             if args.proposed_address is not None
             else (params[1] if len(params) > 1 else None)
         )
-        return CSMOpsBuilder(client).prepare_address_handover_tx(
+        return CSMOpsBuilder(client, allowed_operator_ids=allowed_ids).prepare_address_handover_tx(
             node_operator_id=op_id,
             role=args.role,
             action=args.action,
             proposed_address=proposed_address,
+            allow_new_address=True,
         )
 
     raise SystemExit(f"Error: unsupported CLI command {args.cli!r}.")
@@ -257,8 +298,11 @@ def main(argv: list[str] | None = None) -> None:
     if args.cli:
         result = _run_cli(args)
         print(json.dumps(result, indent=2, ensure_ascii=False))
+        if args.cli in PART2_CLI_COMMANDS and result.get("executable") is False:
+            raise SystemExit(1)
         return
 
+    allowed_ids = parse_allowed_operator_ids(args.allowed_operators)
     warnings.showwarning = _stderr_showwarning
-    server = create_mcp_server(args.mode)
+    server = create_mcp_server(args.mode, allowed_operator_ids=allowed_ids)
     server.run(transport="stdio")

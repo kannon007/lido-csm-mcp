@@ -9,8 +9,8 @@ from web3 import Web3
 
 DEFAULT_RPCS: tuple[str, ...] = (
     "https://ethereum-rpc.publicnode.com",
-    "https://1rpc.io/eth",
-    "https://eth.llamarpc.com",
+    "https://eth.drpc.org",
+    "https://mainnet.gateway.tenderly.co",
 )
 
 CSM_MODULES: dict[str, str] = {
@@ -141,6 +141,25 @@ CSM_ABI: list[dict[str, Any]] = [
             {"name": "head", "type": "uint128"},
             {"name": "tail", "type": "uint128"},
         ],
+    },
+    {
+        "name": "getTopUpQueue",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [
+            {"name": "enabled", "type": "bool"},
+            {"name": "limit", "type": "uint256"},
+            {"name": "length", "type": "uint256"},
+            {"name": "head", "type": "uint256"},
+        ],
+    },
+    {
+        "name": "getTotalModuleStake",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"type": "uint256"}],
     },
     {
         "name": "getNodeOperator",
@@ -278,6 +297,48 @@ ACCOUNTING_ABI: list[dict[str, Any]] = [
         "inputs": [],
         "outputs": [{"type": "uint256"}],
     },
+    {
+        "name": "hasSplits",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [{"type": "uint256"}],
+        "outputs": [{"type": "bool"}],
+    },
+    {
+        "name": "getFeeSplitTransfers",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [
+            {"name": "nodeOperatorId", "type": "uint256"},
+            {"name": "shares", "type": "uint256"},
+        ],
+        "outputs": [
+            {
+                "type": "tuple[]",
+                "components": [
+                    {"name": "recipient", "type": "address"},
+                    {"name": "shares", "type": "uint256"},
+                ],
+            }
+        ],
+    },
+    {
+        "name": "getCustomRewardsClaimer",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [{"type": "uint256"}],
+        "outputs": [{"type": "address"}],
+    },
+]
+
+PARAMETERS_REGISTRY_ABI: list[dict[str, Any]] = [
+    {
+        "name": "QUEUE_LOWEST_PRIORITY",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"type": "uint256"}],
+    },
 ]
 
 FEE_DISTRIBUTOR_ABI: list[dict[str, Any]] = [
@@ -332,6 +393,13 @@ FEE_DISTRIBUTOR_ABI: list[dict[str, Any]] = [
 STETH_ABI: list[dict[str, Any]] = [
     {
         "name": "getPooledEthByShares",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [{"type": "uint256"}],
+        "outputs": [{"type": "uint256"}],
+    },
+    {
+        "name": "getSharesByPooledEth",
         "type": "function",
         "stateMutability": "view",
         "inputs": [{"type": "uint256"}],
@@ -416,6 +484,8 @@ STAKING_ROUTER_ABI: list[dict[str, Any]] = [
                     {"name": "priorityExitShareThreshold", "type": "uint16"},
                     {"name": "maxDepositsPerBlock", "type": "uint64"},
                     {"name": "minDepositBlockDistance", "type": "uint64"},
+                    {"name": "withdrawalCredentialsType", "type": "uint8"},
+                    {"name": "validatorsBalanceGwei", "type": "uint64"},
                 ],
             }
         ],
@@ -430,6 +500,45 @@ STAKING_ROUTER_ABI: list[dict[str, Any]] = [
             {"name": "totalDepositedValidators", "type": "uint256"},
             {"name": "depositableValidatorsCount", "type": "uint256"},
         ],
+    },
+]
+
+STAKING_ROUTER_LEGACY_ABI: list[dict[str, Any]] = [
+    {
+        "name": "getStakingModules",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [
+            {
+                "type": "tuple[]",
+                "components": [
+                    {"name": "id", "type": "uint24"},
+                    {"name": "stakingModuleAddress", "type": "address"},
+                    {"name": "stakingModuleFee", "type": "uint16"},
+                    {"name": "treasuryFee", "type": "uint16"},
+                    {"name": "stakeShareLimit", "type": "uint16"},
+                    {"name": "status", "type": "uint8"},
+                    {"name": "name", "type": "string"},
+                    {"name": "lastDepositAt", "type": "uint64"},
+                    {"name": "lastDepositBlock", "type": "uint256"},
+                    {"name": "exitedValidatorsCount", "type": "uint256"},
+                    {"name": "priorityExitShareThreshold", "type": "uint16"},
+                    {"name": "maxDepositsPerBlock", "type": "uint64"},
+                    {"name": "minDepositBlockDistance", "type": "uint64"},
+                ],
+            }
+        ],
+    },
+]
+
+STAKING_MODULE_V2_ABI: list[dict[str, Any]] = [
+    {
+        "name": "getTotalModuleStake",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"type": "uint256"}],
     },
 ]
 
@@ -588,6 +697,8 @@ def eth_to_wei(amount: str | Decimal | int | float) -> int:
         raise ValueError(f"ETH amount must be finite: {amount!r}")
     if dec <= 0:
         raise ValueError(f"ETH amount must be > 0: {amount!r}")
+    if dec.adjusted() > 60:
+        raise ValueError(f"ETH amount exceeds uint256 wei range: {amount!r}")
 
     wei_dec = dec * WEI_PER_ETH
     if wei_dec != wei_dec.to_integral_value():
@@ -595,7 +706,10 @@ def eth_to_wei(amount: str | Decimal | int | float) -> int:
             f"ETH amount exceeds 18 fractional decimal places (sub-wei precision): {amount!r}"
         )
 
-    return int(wei_dec.to_integral_value())
+    wei_int = int(wei_dec.to_integral_value())
+    if wei_int > UINT256_MAX:
+        raise ValueError(f"ETH amount exceeds uint256 wei maximum: {amount!r}")
+    return wei_int
 
 
 def wei_to_eth_decimal(wei: int) -> Decimal:

@@ -196,7 +196,10 @@ class TestMerkleTamperingAndValidationRejections:
         sib_idx = leaf_idx + 1 if leaf_idx % 2 == 1 else leaf_idx - 1
         tree_data["tree"][sib_idx] = "0x" + "11" * 32
 
-        with pytest.raises(ValueError, match="failed local verification"):
+        with pytest.raises(
+            ValueError,
+            match="internal node hash mismatch|Leaf hash mismatch|failed local verification",
+        ):
             extract_oz_merkle_proof(tree_data, node_operator_id=op_id, expected_root=root)
 
     def test_rejects_spoofed_tree_with_empty_values(self) -> None:
@@ -343,7 +346,7 @@ class TestIpfsValidationAndRealHttpFetching:
                     VALID_CIDV0,
                     gateways=(f"{url1}/ipfs/{{cid}}",),
                 )
-            assert VALID_CIDV0 not in merkle._IPFS_CACHE
+            assert not merkle._IPFS_CACHE
 
     def test_redirect_to_disallowed_scheme_or_http_host_blocked_over_real_tcp(self) -> None:
         hits_file: dict[str, int] = {}
@@ -360,7 +363,7 @@ class TestIpfsValidationAndRealHttpFetching:
                     gateways=(f"{url1}/ipfs/{{cid}}",),
                 )
             assert hits_file["hits"] == 1
-            assert VALID_CIDV0 not in merkle._IPFS_CACHE
+            assert not merkle._IPFS_CACHE
 
         hits_http: dict[str, int] = {}
         with start_local_http_server(
@@ -376,7 +379,7 @@ class TestIpfsValidationAndRealHttpFetching:
                     gateways=(f"{url2}/ipfs/{{cid}}",),
                 )
             assert hits_http["hits"] == 1
-            assert VALID_CIDV0 not in merkle._IPFS_CACHE
+            assert not merkle._IPFS_CACHE
 
     def test_valid_tree_cached_and_second_call_makes_zero_http_requests(self) -> None:
         valid_tree = make_four_leaf_tree()

@@ -35,10 +35,14 @@ class TestSafeBatchAndCastCommandPure:
             "payable": True,
         }
         inputs_values = {"nodeOperatorId": "7"}
+        # Exact ABI encoding for depositETH(7)
+        valid_calldata = (
+            "0x5358fbda0000000000000000000000000000000000000000000000000000000000000007"
+        )
         batch = build_safe_tx_batch(
             to=ADDR_ACCOUNTING_SAMPLE,
             value_wei=10**18,
-            data_hex="0x5358fbda",
+            data_hex=valid_calldata,
             description="Test top-up",
             chain_id=560048,
             contract_method=method,
@@ -50,8 +54,22 @@ class TestSafeBatchAndCastCommandPure:
         assert batch["meta"]["checksum"].startswith("0x")
         assert len(batch["meta"]["checksum"]) == 66
         tx0 = batch["transactions"][0]
+        # Safe UI renders decoded method/inputs ONLY when data is None.
+        assert tx0["data"] is None
         assert tx0["contractMethod"] == method
         assert tx0["contractInputsValues"] == inputs_values
+
+        # Mismatched calldata vs contractInputsValues MUST fail closed
+        with pytest.raises(ValueError, match="does not match calldata"):
+            build_safe_tx_batch(
+                to=ADDR_ACCOUNTING_SAMPLE,
+                value_wei=10**18,
+                data_hex="0x5358fbda",
+                description="Mismatched",
+                chain_id=1,
+                contract_method=method,
+                contract_inputs_values=inputs_values,
+            )
 
         with pytest.raises(ValueError, match="value_wei"):
             build_safe_tx_batch(
@@ -84,9 +102,22 @@ class TestSafeBatchAndCastCommandPure:
         )
         assert "--ledger" in cmd
         assert "--chain 560048" in cmd
-        assert "--value 1000" in cmd
-        assert '--rpc-url "$ETH_RPC_URL"' in cmd
+        assert "--value 1000wei" in cmd
+        # Omit --rpc-url "$ETH_RPC_URL" (breaks PowerShell; cast reads ETH_RPC_URL natively)
+        assert "--rpc-url" not in cmd
         assert "--private-key" not in cmd
+
+        cmd_sig = build_cast_ledger_command(
+            to=ADDR_ACCOUNTING_SAMPLE,
+            value_wei=1000,
+            data_hex="0xdeadbeef",
+            chain_id=1,
+            caller=SAMPLE_ADDR,
+            signature="depositETH(uint256)",
+            scalar_args=["34"],
+        )
+        assert f"--from {SAMPLE_ADDR}" in cmd_sig
+        assert '"depositETH(uint256)" 34' in cmd_sig
 
         cmd_zero = build_cast_ledger_command(
             to=ADDR_ACCOUNTING_SAMPLE,
@@ -266,8 +297,9 @@ class TestLiveClaimRewardsOpsBuilder:
             asset="unsteth",
         )
         assert any("below the Lido Withdrawal Queue minimum" in w for w in res["warnings"])
-        # Real Lido WithdrawalQueue reverts on-chain for < 100 wei
+        # Real Lido WithdrawalQueue reverts on-chain for < 100 wei and marks executable=False
         assert res["simulation"]["ok"] is False
+        assert res["executable"] is False
 
     def test_live_mainnet_deficit_operator_cannot_claim_zero_net_rewards(
         self,

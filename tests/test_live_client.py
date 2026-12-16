@@ -216,10 +216,12 @@ class TestClientConfigAndValidation:
             mainnet_0x01_client.find_node_operators_by_address(ADDR_PROPOSED, max_scan=2001)
         with pytest.raises(ValueError, match="limit"):
             mainnet_0x01_client.scan_at_risk_operators(limit=0)
+        with pytest.raises(ValueError, match="limit"):
+            mainnet_0x01_client.scan_at_risk_operators(limit=201)
         with pytest.raises(ValueError, match="start_id"):
             mainnet_0x01_client.scan_at_risk_operators(start_id=-1)
         with pytest.raises(ValueError, match="max_scan"):
-            mainnet_0x01_client.scan_at_risk_operators(max_scan=2001)
+            mainnet_0x01_client.scan_at_risk_operators(max_scan=501)
 
 
 @pytest.mark.live

@@ -1,38 +1,40 @@
 # Security Policy
 
-`lido-csm-mcp` is designed from the ground up for **non-custodial** Ethereum staking operations on Lido Community Staking Module (`0x01` and `0x02` CSM v3).
+`lido-csm-mcp` is designed from the ground up for **non-custodial, defense-in-depth** Ethereum staking operations on Lido Community Staking Module (`0x01` and `0x02` CSM v3).
 
-## Non-Custodial Trust Model
+## Non-Custodial Trust Model (5 Core Invariants)
 
-`lido-csm-mcp` enforces a strict two-part architectural boundary:
-
-- **Part 1 — Read-Only Diagnostics (`--mode read-only`)**:
-  - Executes only Ethereum `eth_call` reads (including Multicall3 `aggregate3`) and bounded IPFS Merkle tree fetches.
-  - Registers only the 6 inspection MCP tools and allows only the 6 read-only `--cli` commands.
-  - Recommended default for automated monitoring, alert bots, and untrusted or shared LLM sessions.
-- **Part 2 — Unsigned Transaction Preparation (`--mode full`)**:
-  - Adds 3 non-custodial transaction builders (`prepare_bond_topup_tx`, `prepare_claim_rewards_tx`, `prepare_address_handover_tx`).
-  - Simulates every transaction via `eth_call` (using state-override balance simulation for `depositETH`), then emits unsigned calldata, a Safe Transaction Builder v1.0 JSON batch, and a Foundry `cast send --ledger` command.
-  - **Zero custody**: The codebase never accepts private keys, mnemonics, or keystore files, never signs transactions, and never calls `eth_sendRawTransaction`.
-
-### Hard Read-Only Lock
-
-Setting `--mode read-only` on the command line or `LIDO_CSM_MODE=read-only` in the environment enforces a hard startup lock:
-
-- In MCP server mode, Part 2 tools are **never registered** on the MCP server instance, so an LLM client cannot discover or invoke them.
-- In CLI mode, `prep-topup`, `prep-claim`, and `prep-handover` immediately exit with a non-zero error before initializing RPC clients or builders.
+1. **Single Root of Trust (`LidoLocator` Pinning & Chain Isolation)**:
+   - Official `LidoLocator` proxies are hard-pinned per chain (`1`: `0xC1d0b3DE6792Bf6b4b37EccdcC24e45978Cfd2Eb`, Hoodi `560048`: `0xe2EF9536DAAAEBFf5b1c130957AB3E80056b06D8`; unknown chains fail closed unless `LIDO_LOCATOR_ADDRESS` is set explicitly).
+   - Before preparing any Part 2 unsigned transaction, `CSMClient.verify_pinned_targets()` resolves `LidoLocator -> StakingRouter.getStakingModules() -> CSModule / ACCOUNTING()` at a single pinned block and refuses any target not registered in `StakingRouter`.
+   - Configuring an explicit `ETH_RPC_URL` never appends Mainnet `DEFAULT_RPCS`, initial `chain_id` is locked against cross-chain failover, and cached contract addresses are cleared on RPC switches.
+2. **Fail-Closed Execution Modes & Centralized Trust Boundary (`security.py`)**:
+   - **Default Mode (`--mode read-only`)**: Fail-closed default. Registers only the **7 Part 1 read-only inspection tools** and blocks all Part 2 CLI builders before client initialization.
+   - **Opt-In Ops Mode (`--mode full`)**: Adds the 3 Part 2 unsigned transaction builders annotated with `readOnlyHint=False, destructiveHint=True, idempotentHint=False`.
+   - **CLI-Only New Handover Addresses**: To mitigate indirect prompt injection, the MCP `prepare_address_handover_tx` tool **physically omits `proposed_address`** and only permits `confirm` (existing on-chain pending address) or `reset` (resets manager to existing on-chain reward address). Introducing any new address (`propose` or `change`) is **CLI-only** (`lido-csm-mcp --mode full --cli prep-handover ...`).
+   - **Operator Allowlist (`LIDO_CSM_OPERATOR_IDS` / `--allowed-operators`)**: Optional startup allowlist that blocks Part 2 transaction builders for any Node Operator ID outside the permitted set (preventing prompt-injected `depositETH` donations to arbitrary operator IDs).
+   - **URL Secret Redaction & External Text Sanitization**: `ETH_RPC_URL` and `IPFS_GATEWAY_URL` credentials/API-key paths are stripped (`scheme://host[:port]`) from all tool outputs, logs, and exceptions. Untrusted on-chain strings (`StakingRouter.name`, `treeCid`, revert messages) are sanitized and truncated.
+3. **Zero Custody (Enforced by Recursive AST Audit in CI)**:
+   - The codebase never accepts private keys, mnemonics, or keystores, never imports signing libraries (`eth_account`, `eth_keys`) or `subprocess`, and never calls `eth_sendRawTransaction`.
+4. **Full-Tree Merkle Integrity & Proxy-Safe IPFS Hardening (`merkle.py`)**:
+   - Every IPFS Merkle tree is validated end-to-end **before caching**: all `tree[i]` entries strict `bytes32`, all internal nodes bottom-up `sorted_keccak(2i+1, 2i+2)`, unique `nodeOperatorId` and leaf `treeIndex` bijection, and every leaf `hash_oz_leaf == tree[treeIndex]` — defeating forged non-membership trees and cache poisoning.
+   - Cache keys bind `(cid, expected_root)`. Redirects block `https -> http` downgrade, block remote-to-loopback/non-global-IP SSRF, cap at 3 hops, and close 3xx response streams without reading bodies (preventing 20 MiB cap bypass).
+5. **Zero-Contradiction Safe & Ledger Clear-Signing Verification**:
+   - Safe Transaction Builder v1.0 batches compute the exact `safe-global/safe-react-apps` `checksum.ts` (`serializeJSONObject`) Keccak-256 checksum, verify ABI re-encoding matches raw calldata byte-for-byte, and emit `"data": null` in ABI mode so Safe UI displays decoded parameters with zero checksum warnings.
+   - Every Part 2 output includes `target_verification` and `ledger_verification` with 4-character grouped checksum addresses (`0x c143 c442 ...`), 4-byte selector, value, and pinned block number.
+   - `"executable"` equals `bool(simulation["ok"])`, and CLI Part 2 commands exit non-zero whenever `executable` is `false`.
 
 ## Safe Multisig & Ledger Hardware Verification Checklist
 
 Treat all AI-generated or tool-generated transaction payloads as **untrusted until verified independently on your Safe UI and hardware wallet screen**. Before signing any transaction prepared by `lido-csm-mcp`:
 
-1. **Verify the Target Contract (`to`) Address**:
+1. **Verify the Target Contract (`to`) Address** (using the 4-char grouped `ledger_verification.to_grouped` field):
    - **Address Handover (`CSModule`)**:
      - `0x01 CSM` Mainnet: `0xdA7dE2ECdDfccC6c3AF10108Db212ACBBf9EA83F`
      - `0x02 CSM` Mainnet: `0x792Cd25e4aE3578375031FB55e048E163A804F7B`
    - **Bond Top-Up & Reward Claims (`CSAccounting`)**:
-     - Auto-discovered on-chain via `CSModule.ACCOUNTING()`. Cross-check the `to` address against Lido's official [deployed contracts documentation](https://docs.lido.fi/deployed-contracts/) and Etherscan verified source.
-2. **Verify the 4-Byte Function Selector** (first 10 hex characters of `data`):
+     - Verified at `target_verification.block_number` against the pinned `LidoLocator` -> `StakingRouter` -> `CSModule.ACCOUNTING()`. Cross-check against Lido's official [deployed contracts documentation](https://docs.lido.fi/deployed-contracts/).
+2. **Verify the 4-Byte Function Selector** (first 10 hex characters of `unsigned_tx.data` / `ledger_verification.selector`):
    | Operation | Solidity Signature | 4-Byte Selector | Target Contract |
    | :--- | :--- | :--- | :--- |
    | Bond top-up | `depositETH(uint256)` | `0x5358fbda` | `CSAccounting` |
@@ -47,35 +49,15 @@ Treat all AI-generated or tool-generated transaction payloads as **untrusted unt
    | Change reward (EMP) | `changeNodeOperatorRewardAddress(uint256,address)` | `0x75a401da` | `CSModule` |
 3. **Verify Decoded Safe `contractMethod` & `contractInputsValues`**:
    - When importing `safe_tx_builder_json` into Safe Transaction Builder, inspect the decoded method name, `nodeOperatorId`, `value` (ETH wei), and any `proposedAddress`/`newAddress` fields.
-   - Verify the Safe UI does not warn of a checksum mismatch (`meta.checksum` is a deterministic Keccak-256 digest of the batch).
+   - Confirm Safe UI displays **no checksum mismatch warning** (`meta.checksum` matches Safe `checksum.ts`).
    - For `prepare_claim_rewards_tx` with no explicit amount, `stETHAmount` / `wstETHAmount` is intentionally `UINT256_MAX` (`2^256 - 1`) for rebase-safe full claiming.
-4. **Verify `--chain` Flag & `value` for Ledger (`cast send`)**:
+4. **Verify `--chain`, `--from`, & `--value` for Ledger (`cast send`)**:
+   - Export `ETH_RPC_URL` in your shell (`cast` reads `ETH_RPC_URL` natively across Linux, macOS, and Windows PowerShell).
    - Confirm `--chain 1` (Ethereum Mainnet) matches your intended network.
-   - Confirm `--value <wei>` is present **only** for `depositETH` and equals your exact intended ETH top-up in wei (all claim and handover transactions must have `value = 0`).
-   - Confirm the target contract, ETH value, and selector/calldata hash on the Ledger device screen before approving.
-5. **Confirm `simulation.ok == true` & Authorized Caller**:
-   - Verify that `simulation.ok` is `true` and that you are signing from an authorized `required_caller` / `eligible_callers` address (e.g., pending address for `confirm`, reward/manager address for `claimRewards*`).
-
-## IPFS & RPC Threat Model
-
-### IPFS Merkle Tree Hardening (`src/lido_csm_mcp/merkle.py`)
-
-Because reward Merkle trees are fetched from public IPFS gateways, `lido-csm-mcp` treats every IPFS response as untrusted input:
-
-- **Strict CID Validation**: Accepts only valid CIDv0 (`Qm...`, 46 base58 chars) or base32 CIDv1 (`b...`) identifiers before constructing any URL.
-- **HTTPS-Only Gateway Policy**: Only `https://` gateway URLs are allowed (with an explicit exception for `http://` strictly on loopback hosts `127.0.0.1`, `localhost`, and `::1` for local IPFS daemons). Custom redirect handlers enforce the same policy on every HTTP redirect hop, preventing SSRF or protocol downgrade attacks.
-- **Bounded Downloads & Memory**: Streams responses in 64 KiB chunks with a hard **20 MiB** (`MAX_IPFS_RESPONSE_BYTES`) cap and an LRU cache bounded to 8 entries.
-- **Cryptographic Proof Verification**:
-  1. Validates OpenZeppelin `standard-v1` schema (`leafEncoding == ["uint256", "uint256"]`, odd-length `tree`, consistent leaf count).
-  2. Verifies `tree[0]` matches on-chain `FEE_DISTRIBUTOR.treeRoot()` (case-insensitive `bytes32` equality).
-  3. Recomputes the double-keccak leaf hash `keccak256(keccak256(abi.encode(nodeOperatorId, cumulativeFeeShares)))` and locally verifies the sorted-pair Merkle proof against `treeRoot`.
-  4. Cross-checks claimable shares on-chain via `FEE_DISTRIBUTOR.getFeesToDistribute(...)` and `ACCOUNTING.getClaimableBondShares(...)`.
-
-### Ethereum RPC Threat Model (`src/lido_csm_mcp/client.py`)
-
-- **Malicious or Stale RPC Protection**: A compromised public RPC could return stale state or forged `eth_call` results. For high-value operations, configure `ETH_RPC_URL` to your own Ethereum execution client (e.g., Reth, Geth, Nethermind, Besu) or a trusted authenticated provider.
-- **Contract Revert vs. Transport Fault Separation**: On-chain reverts (`ContractLogicError`, `BadFunctionCallOutput`, revert messages) are surfaced immediately and never silently masked by RPC failover.
-- **No Sensitive Output on Stdout**: Logs and warnings are written exclusively to `stderr` to prevent JSON-RPC framing corruption or injection in MCP stdio transports.
+   - Confirm `--value <N>wei` is present **only** for `depositETH` and matches your intended ETH top-up.
+   - Confirm every character of the grouped target/beneficiary/new address on the physical Ledger device screen before approving.
+5. **Confirm `executable == true`, `simulation.ok == true`, & Authorized Caller**:
+   - Verify `executable` is `true`, inspect `warnings`, and verify your signing address is listed in `unsigned_tx.eligible_callers` (including custom rewards claimers) or matches `required_caller`.
 
 ## Reporting a Vulnerability
 

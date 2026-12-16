@@ -33,19 +33,34 @@ PART2_TOOLS = {
 
 FORBIDDEN_CUSTODY_TOKENS = (
     "send_raw_transaction",
+    "eth_sendRawTransaction",
     "sign_transaction",
+    "sign_message",
+    "sign_typed_data",
     "from_mnemonic",
     "Account.from_key",
     "--private-key",
 )
 
+FORBIDDEN_CUSTODY_IMPORTS = frozenset(
+    {
+        "eth_account",
+        "eth_keys",
+        "mnemonic",
+        "subprocess",
+    }
+)
+
 FORBIDDEN_MOCK_IDENTIFIERS = frozenset(
     {
+        "Mock",
         "MagicMock",
         "AsyncMock",
         "PropertyMock",
         "NonCallableMock",
         "create_autospec",
+        "patch",
+        "mocker",
     }
 )
 
@@ -120,7 +135,7 @@ class TestStaticSecurityAndZeroMockAudits:
 
     def test_zero_private_key_handling_in_source(self) -> None:
         src_dir = Path(__file__).resolve().parent.parent / "src" / "lido_csm_mcp"
-        py_files = sorted(src_dir.glob("*.py"))
+        py_files = sorted(src_dir.rglob("*.py"))
         assert py_files
 
         violations: list[str] = []
@@ -129,11 +144,22 @@ class TestStaticSecurityAndZeroMockAudits:
             for token in FORBIDDEN_CUSTODY_TOKENS:
                 if token in content:
                     violations.append(f"{path.name}: found forbidden token {token!r}")
+            tree = ast.parse(content, filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        root = alias.name.split(".")[0]
+                        if root in FORBIDDEN_CUSTODY_IMPORTS:
+                            violations.append(f"{path.name}:{node.lineno}: imports {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    root = (node.module or "").split(".")[0]
+                    if root in FORBIDDEN_CUSTODY_IMPORTS:
+                        violations.append(f"{path.name}:{node.lineno}: imports from {node.module}")
 
         assert not violations, "Zero-private-key audit failed:\n" + "\n".join(violations)
 
     def test_zero_mocks_in_test_suite(self) -> None:
-        """AST audit enforcing zero unittest.mock / MagicMock / patch / monkeypatch.setattr."""
+        """AST audit enforcing zero unittest.mock / Mock / patch / monkeypatch.setattr."""
         tests_dir = Path(__file__).resolve().parent
         py_files = sorted(tests_dir.rglob("*.py"))
         assert py_files
@@ -144,25 +170,32 @@ class TestStaticSecurityAndZeroMockAudits:
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
-                        if alias.name == "unittest.mock" or alias.name.startswith("unittest.mock."):
+                        if (
+                            alias.name == "unittest.mock"
+                            or alias.name.startswith("unittest.mock.")
+                            or alias.name == "mock"
+                        ):
                             violations.append(f"{path.name}:{node.lineno}: imports {alias.name}")
                 elif isinstance(node, ast.ImportFrom):
                     mod = node.module or ""
-                    if mod == "unittest.mock" or mod.startswith("unittest.mock."):
+                    if mod == "unittest.mock" or mod.startswith("unittest.mock.") or mod == "mock":
                         violations.append(f"{path.name}:{node.lineno}: imports from {mod}")
+                    if mod == "unittest":
+                        for alias in node.names:
+                            if alias.name == "mock":
+                                violations.append(
+                                    f"{path.name}:{node.lineno}: imports mock from unittest"
+                                )
                 elif isinstance(node, ast.Name) and node.id in FORBIDDEN_MOCK_IDENTIFIERS:
                     violations.append(f"{path.name}:{node.lineno}: uses {node.id}")
                 elif isinstance(node, ast.Attribute):
                     if node.attr in FORBIDDEN_MOCK_IDENTIFIERS:
                         violations.append(f"{path.name}:{node.lineno}: accesses .{node.attr}")
-                    if (
-                        node.attr == "setattr"
-                        and isinstance(node.value, ast.Name)
-                        and node.value.id == "monkeypatch"
-                    ):
-                        violations.append(
-                            f"{path.name}:{node.lineno}: uses monkeypatch.setattr to mock"
-                        )
+                    if node.attr == "setattr" and isinstance(node.value, ast.Name):
+                        if node.value.id in ("monkeypatch", "MonkeyPatch"):
+                            violations.append(
+                                f"{path.name}:{node.lineno}: uses {node.value.id}.setattr to mock"
+                            )
 
         assert not violations, "Zero-mock audit failed:\n" + "\n".join(violations)
 
@@ -205,17 +238,22 @@ class TestLiveCliAndMcpStdioE2E:
         assert p_risk.returncode == 0, p_risk.stderr
         assert json.loads(p_risk.stdout)["counts"]["ACTION_REQUIRED"] >= 1
 
-        # Part 2: prep-topup (verifies non-null summary & live simulation ok)
-        p_topup = _run_cli_subprocess(["--cli", "prep-topup", deficit_id])
+        # Part 2: prep-topup requires explicit --mode full (fail-closed default is read-only)
+        p_topup = _run_cli_subprocess(["--mode", "full", "--cli", "prep-topup", deficit_id])
         assert p_topup.returncode == 0, p_topup.stderr
         d_topup = json.loads(p_topup.stdout)
         assert d_topup["summary"]["current_bond_eth"] is not None
         assert d_topup["summary"]["required_bond_eth"] is not None
         assert d_topup["simulation"]["ok"] is True
+        assert d_topup["executable"] is True
+        assert d_topup["target_verification"]["lido_locator"].startswith("0x")
+        assert d_topup["ledger_verification"]["to_grouped"].startswith("0x ")
 
-        # Part 2: prep-handover propose
+        # Part 2: prep-handover propose (CLI-only)
         p_ho = _run_cli_subprocess(
             [
+                "--mode",
+                "full",
                 "--cli",
                 "prep-handover",
                 healthy_id,
@@ -228,7 +266,9 @@ class TestLiveCliAndMcpStdioE2E:
             ]
         )
         assert p_ho.returncode == 0, p_ho.stderr
-        assert json.loads(p_ho.stdout)["simulation"]["ok"] is True
+        d_ho = json.loads(p_ho.stdout)
+        assert d_ho["simulation"]["ok"] is True
+        assert d_ho["executable"] is True
 
     def test_live_mcp_stdio_handshake_list_and_live_tool_call(self) -> None:
         """Spawn real MCP stdio server, run JSON-RPC handshake + live tools/call on Mainnet 0x02."""
