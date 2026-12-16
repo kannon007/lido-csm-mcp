@@ -126,50 +126,12 @@ def _abi_to_safe_contract_method(
     raise ValueError(f"Function {fn_name!r} not found in ABI")
 
 
-def _parse_safe_input_value(abi_type: str, raw_val: str) -> Any:
-    """Convert a Safe Transaction Builder string input value into a web3 ABI argument."""
-    if not isinstance(raw_val, str):
-        raise ValueError(f"Safe contractInputsValues entry for {abi_type} must be a string.")
-    if abi_type.startswith(("uint", "int")) and not abi_type.endswith("]"):
-        cleaned = raw_val.strip()
-        if not cleaned or not cleaned.isascii():
-            raise ValueError(f"Invalid integer Safe input for {abi_type}: {raw_val!r}")
-        if cleaned.startswith("-"):
-            if not cleaned[1:].isdigit():
-                raise ValueError(f"Invalid integer Safe input for {abi_type}: {raw_val!r}")
-        elif not cleaned.isdigit():
-            raise ValueError(f"Invalid integer Safe input for {abi_type}: {raw_val!r}")
-        return int(cleaned)
-    if abi_type == "address":
-        return _validate_checksum_address(raw_val, "Safe input address")
-    if abi_type == "bool":
-        low = raw_val.strip().lower()
-        if low == "true":
-            return True
-        if low == "false":
-            return False
-        raise ValueError(f"Invalid bool Safe input: {raw_val!r}")
-    if abi_type == "bytes32":
-        return _parse_bytes32_strict(raw_val, label="Safe bytes32 input")
-    if abi_type == "bytes32[]":
-        parsed = json.loads(raw_val)
-        if not isinstance(parsed, list):
-            raise ValueError("Safe bytes32[] input must be a JSON array string.")
-        return [_parse_bytes32_strict(item, label="Safe bytes32[] element") for item in parsed]
-    if abi_type == "bytes":
-        clean_hex = _validate_hex_calldata(raw_val)
-        return bytes.fromhex(clean_hex[2:])
-    if abi_type == "string":
-        return raw_val
-    raise ValueError(f"Unsupported Safe ABI input type for cross-verification: {abi_type!r}")
-
-
 def _verify_safe_abi_matches_calldata(
     contract_method: dict[str, Any],
     contract_inputs_values: dict[str, str],
     expected_data_hex: str,
 ) -> None:
-    """Re-encode Safe ``contractMethod`` + ``contractInputsValues`` and assert calldata parity."""
+    """Decode ``expected_data_hex`` via ``web3`` and assert parity with Safe ABI fields."""
     fn_name = contract_method.get("name")
     inputs = contract_method.get("inputs")
     if not isinstance(fn_name, str) or not isinstance(inputs, list):
@@ -182,20 +144,50 @@ def _verify_safe_abi_matches_calldata(
         "outputs": [],
         "stateMutability": "payable" if contract_method.get("payable") else "nonpayable",
     }
-    args: list[Any] = []
-    for inp in inputs:
-        inp_name = inp.get("name", "")
-        if inp_name not in contract_inputs_values:
-            raise ValueError(f"Missing Safe contractInputsValues key: {inp_name!r}")
-        args.append(_parse_safe_input_value(inp["type"], contract_inputs_values[inp_name]))
-
-    dummy_contract = Web3().eth.contract(abi=[abi_entry])
-    reencoded = encode_contract_call_hex(dummy_contract, fn_name, args)
-    if reencoded.lower() != expected_data_hex.lower():
-        raise ValueError(
-            "Safe contractMethod/contractInputsValues encoding does not match calldata "
-            f"({reencoded[:18]}... != {expected_data_hex[:18]}...)."
+    try:
+        fn_obj, decoded = (
+            Web3().eth.contract(abi=[abi_entry]).decode_function_input(expected_data_hex)
         )
+    except Exception as exc:
+        raise ValueError(
+            "Safe contractMethod/contractInputsValues encoding does not match calldata."
+        ) from exc
+
+    if fn_obj.fn_name != fn_name:
+        raise ValueError("Safe contractMethod name does not match calldata.")
+
+    for inp in inputs:
+        name = inp.get("name", "")
+        if name not in contract_inputs_values:
+            raise ValueError(f"Missing Safe contractInputsValues key: {name!r}")
+        raw_val = contract_inputs_values[name]
+        if not isinstance(raw_val, str):
+            raise ValueError(f"Safe contractInputsValues[{name!r}] must be a string.")
+        dec_val = decoded[name]
+        abi_type = inp["type"]
+        if abi_type == "address":
+            matches = (
+                Web3.to_checksum_address(dec_val).lower()
+                == _validate_checksum_address(raw_val, "Safe input address").lower()
+            )
+        elif abi_type == "bytes32[]":
+            parsed = json.loads(raw_val)
+            matches = isinstance(parsed, list) and [
+                ("0x" + bytes(x).hex()).lower() for x in dec_val
+            ] == [_validate_hex_calldata(x).lower() for x in parsed]
+        elif isinstance(dec_val, (bytes, bytearray)):
+            matches = ("0x" + bytes(dec_val).hex()).lower() == _validate_hex_calldata(
+                raw_val
+            ).lower()
+        elif isinstance(dec_val, bool):
+            matches = str(dec_val).lower() == raw_val.strip().lower()
+        else:
+            matches = str(dec_val) == raw_val.strip()
+        if not matches:
+            raise ValueError(
+                f"Safe contractMethod/contractInputsValues encoding does not match calldata "
+                f"(argument {name!r})."
+            )
 
 
 def serialize_safe_json_object(obj: Any) -> str:
@@ -336,28 +328,18 @@ def _build_ledger_verification(
     data_hex: str,
     value_wei: int,
     function_signature: str,
-    target_verification: dict[str, Any],
     expected_caller: str | None = None,
     eligible_callers: list[str] | None = None,
     extra_addresses: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Build a standardized hardware-wallet clear-signing verification block."""
-    to_grouped = format_address_groups(to)
-    selector = data_hex[:10].lower()
-    value_eth = wei_to_eth_str(value_wei)
-
+    """Build hardware-wallet clear-signing verification fields with 4-char grouped addresses."""
     block: dict[str, Any] = {
-        "chain_id": target_verification["chain_id"],
-        "pinned_block_number": target_verification["block_number"],
-        "lido_locator": target_verification["lido_locator"],
-        "staking_module_id": target_verification["staking_module_id"],
-        "staking_module_name": target_verification["staking_module_name"],
         "to": to,
-        "to_grouped": to_grouped,
-        "selector": selector,
+        "to_grouped": format_address_groups(to),
+        "selector": data_hex[:10].lower(),
         "function": function_signature,
         "value_wei": str(value_wei),
-        "value_eth": value_eth,
+        "value_eth": wei_to_eth_str(value_wei),
     }
     if expected_caller is not None:
         block["expected_caller"] = expected_caller
@@ -370,28 +352,7 @@ def _build_ledger_verification(
         for key, addr in extra_addresses.items():
             block[key] = addr
             block[f"{key}_grouped"] = format_address_groups(addr)
-
-    checklist = [
-        f"Verify contract 'to' on hardware screen: {to_grouped}",
-        f"Verify selector {selector} ({function_signature}) and value {value_eth} ETH",
-        f"Target pinned via LidoLocator {target_verification['lido_locator']} "
-        f"at block {target_verification['block_number']}",
-    ]
-    if extra_addresses:
-        for key, addr in extra_addresses.items():
-            checklist.append(f"Verify {key}: {format_address_groups(addr)}")
-    block["verification_checklist"] = checklist
     return block
-
-
-def _parse_legacy_excess_or_deficit_wei(raw_eth: Any) -> int:
-    """Fallback conversion when only ``excess_or_deficit_eth`` is present."""
-    dec = Decimal(str(raw_eth).strip())
-    if dec == 0:
-        return 0
-    if dec > 0:
-        return eth_to_wei(dec)
-    return -eth_to_wei(-dec)
 
 
 class CSMOpsBuilder:
@@ -503,11 +464,7 @@ class CSMOpsBuilder:
 
         health = self._client.get_node_operator_health(op_id, block_identifier=pinned_block)
         bond = health["bond"]
-
-        if "excess_or_deficit_wei" in bond and bond["excess_or_deficit_wei"] is not None:
-            deficit_wei = int(bond["excess_or_deficit_wei"])
-        else:
-            deficit_wei = _parse_legacy_excess_or_deficit_wei(bond.get("excess_or_deficit_eth", 0))
+        deficit_wei = int(bond["excess_or_deficit_wei"])
 
         warnings: list[str] = []
         if bond.get("locked_expired") and int(bond.get("locked_wei", 0)) > 0:
@@ -594,7 +551,6 @@ class CSMOpsBuilder:
             data_hex=data_hex,
             value_wei=value_wei,
             function_signature="depositETH(uint256)",
-            target_verification=target_verification,
             extra_addresses={
                 "beneficiary_manager": manager_addr,
                 "beneficiary_reward": reward_addr,
@@ -832,7 +788,6 @@ class CSMOpsBuilder:
             data_hex=data_hex,
             value_wei=0,
             function_signature=fn_sig,
-            target_verification=target_verification,
             eligible_callers=eligible_callers,
             extra_addresses={"recipient_reward": reward_addr},
         )
@@ -1147,7 +1102,6 @@ class CSMOpsBuilder:
             data_hex=data_hex,
             value_wei=0,
             function_signature=fn_sig,
-            target_verification=target_verification,
             expected_caller=required_caller,
             extra_addresses=extra_ledger_addrs,
         )

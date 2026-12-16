@@ -10,7 +10,6 @@ import os
 import subprocess
 import sys
 import threading
-import urllib.request
 from typing import Any
 
 import pytest
@@ -33,7 +32,7 @@ from lido_csm_mcp.client import (
 )
 from lido_csm_mcp.merkle import (
     _parse_bytes32,
-    _SafeRedirectHandler,
+    _validate_redirect_target,
     clear_ipfs_cache,
     extract_oz_merkle_proof,
     fetch_merkle_tree_json,
@@ -338,24 +337,20 @@ class TestMerkleFullTreeAndRedirectHardening:
         assert verify_oz_merkle_proof(b"\x11" * 32, [], ws_hash) is False
 
     def test_redirect_handler_blocks_downgrade_and_remote_to_loopback_ssrf(self) -> None:
-        handler = _SafeRedirectHandler("https://ipfs.io/ipfs/" + VALID_CIDV0)
-        req = urllib.request.Request("https://ipfs.io/ipfs/" + VALID_CIDV0)
-        dummy_headers: Any = {}
+        base_url = "https://ipfs.io/ipfs/" + VALID_CIDV0
 
         # HTTPS -> HTTP downgrade blocked
         with pytest.raises(ValueError, match="downgrade|Disallowed"):
-            handler.redirect_request(
-                req, None, 302, "Found", dummy_headers, "http://ipfs.io/ipfs/" + VALID_CIDV0
+            _validate_redirect_target(
+                base_url, "http://ipfs.io/ipfs/" + VALID_CIDV0, initial_is_loopback=False
             )
         # Remote HTTPS -> loopback SSRF blocked
         with pytest.raises(ValueError, match="loopback|private|Disallowed"):
-            handler.redirect_request(
-                req, None, 302, "Found", dummy_headers, "http://127.0.0.1:8545/"
-            )
+            _validate_redirect_target(base_url, "http://127.0.0.1:8545/", initial_is_loopback=False)
         # Remote HTTPS -> cloud metadata link-local SSRF blocked
         with pytest.raises(ValueError, match="non-global|private|Disallowed"):
-            handler.redirect_request(
-                req, None, 302, "Found", dummy_headers, "https://169.254.169.254/latest/"
+            _validate_redirect_target(
+                base_url, "https://169.254.169.254/latest/", initial_is_loopback=False
             )
 
     def test_http_302_large_body_and_redirect_loop_blocked_over_real_tcp(self) -> None:

@@ -245,6 +245,36 @@ def _is_block_state_unavailable(exc: Exception) -> bool:
     return any(phrase in msg for phrase in _BLOCK_UNAVAILABLE_PHRASES)
 
 
+def _call_pinned_or_latest(
+    call_at_block: Callable[[int | str], _T],
+    block_identifier: int | None,
+    *,
+    before_latest: Callable[[], None] | None = None,
+) -> _T:
+    """Call at *block_identifier*, falling back to ``'latest'`` only on pruned/lagging RPCs."""
+    if block_identifier is None:
+        return call_at_block("latest")
+    try:
+        return call_at_block(block_identifier)
+    except Exception as exc:
+        if not _is_block_state_unavailable(exc):
+            raise
+        if before_latest is not None:
+            before_latest()
+        return call_at_block("latest")
+
+
+def _is_non_retryable(exc: Exception) -> bool:
+    """Return True if *exc* must propagate immediately without triggering RPC failover."""
+    if _is_contract_revert(exc) or isinstance(exc, _NonRetryableValidationError):
+        return True
+    return (
+        isinstance(exc, ValueError)
+        and not isinstance(exc, (json.JSONDecodeError, Web3ValueError))
+        and not (exc.args and isinstance(exc.args[0], dict))
+    )
+
+
 def _is_contract_revert(exc: Exception) -> bool:
     """Return True if *exc* represents a real on-chain EVM revert rather than an RPC fault.
 
@@ -538,9 +568,6 @@ class CSMClient:
             w3, active_rpc, chain_id = self._connect_snapshot(exclude=exclude)
             if self._contracts and self._addresses:
                 return w3, dict(self._contracts), active_rpc, chain_id, dict(self._addresses)
-            if self._addresses:
-                self._contracts = self._bind_contracts(w3, self._addresses)
-                return w3, dict(self._contracts), active_rpc, chain_id, dict(self._addresses)
 
             block_num = int(w3.eth.block_number)
             csm_addr = Web3.to_checksum_address(self.csm_address)
@@ -621,13 +648,7 @@ class CSMClient:
                 w3, used_rpc, chain_id = self._connect_snapshot(exclude=excluded)
                 return fn(w3, used_rpc, chain_id)
             except Exception as exc:
-                if _is_contract_revert(exc) or isinstance(exc, _NonRetryableValidationError):
-                    raise
-                if (
-                    isinstance(exc, ValueError)
-                    and not isinstance(exc, (json.JSONDecodeError, Web3ValueError))
-                    and not (exc.args and isinstance(exc.args[0], dict))
-                ):
+                if _is_non_retryable(exc):
                     raise
                 self._failover_from(used_rpc, excluded, exc)
 
@@ -643,13 +664,7 @@ class CSMClient:
                 )
                 return fn(w3, contracts)
             except Exception as exc:
-                if _is_contract_revert(exc) or isinstance(exc, _NonRetryableValidationError):
-                    raise
-                if (
-                    isinstance(exc, ValueError)
-                    and not isinstance(exc, (json.JSONDecodeError, Web3ValueError))
-                    and not (exc.args and isinstance(exc.args[0], dict))
-                ):
+                if _is_non_retryable(exc):
                     raise
                 self._failover_from(used_rpc, excluded, exc)
 
@@ -768,28 +783,19 @@ class CSMClient:
 
         def _fetch(_w3: Web3, contracts: dict[str, Any]) -> str | None:
             acc = contracts["accounting"]
-            blk: int | str = block_identifier if block_identifier is not None else "latest"
-            try:
-                claimer = Web3.to_checksum_address(
-                    acc.functions.getCustomRewardsClaimer(op_id).call(block_identifier=blk)
-                )
-            except Exception as exc:
-                if _is_contract_revert(exc):
-                    return None
-                if block_identifier is not None and _is_block_state_unavailable(exc):
-                    try:
-                        claimer = Web3.to_checksum_address(
-                            acc.functions.getCustomRewardsClaimer(op_id).call(
-                                block_identifier="latest"
-                            )
-                        )
-                    except Exception as latest_exc:
-                        if _is_contract_revert(latest_exc):
-                            return None
-                        raise
-                else:
+
+            def _call(blk: int | str) -> str | None:
+                try:
+                    claimer = Web3.to_checksum_address(
+                        acc.functions.getCustomRewardsClaimer(op_id).call(block_identifier=blk)
+                    )
+                    return None if _is_zero_address(claimer) else claimer
+                except Exception as exc:
+                    if _is_contract_revert(exc):
+                        return None
                     raise
-            return None if _is_zero_address(claimer) else claimer
+
+            return _call_pinned_or_latest(_call, block_identifier)
 
         return self._call_with_failover(_fetch)
 
@@ -806,21 +812,14 @@ class CSMClient:
 
         def _fetch(_w3: Web3, contracts: dict[str, Any]) -> int:
             steth = contracts["steth"]
-            blk: int | str = block_identifier if block_identifier is not None else "latest"
-            try:
+
+            def _call(blk: int | str) -> int:
                 shares = int(
                     steth.functions.getSharesByPooledEth(wei_val).call(block_identifier=blk)
                 )
                 return self._shares_to_wei(steth, shares, block_identifier=blk)
-            except Exception as exc:
-                if block_identifier is not None and _is_block_state_unavailable(exc):
-                    shares = int(
-                        steth.functions.getSharesByPooledEth(wei_val).call(
-                            block_identifier="latest"
-                        )
-                    )
-                    return self._shares_to_wei(steth, shares, block_identifier="latest")
-                raise
+
+            return _call_pinned_or_latest(_call, block_identifier)
 
         return self._call_with_failover(_fetch)
 
@@ -1007,14 +1006,13 @@ class CSMClient:
                 if not ok_q or not ret_q:
                     break
                 head_i, tail_i = (int(v) for v in abi_decode(["uint128", "uint128"], ret_q))
-                span = max(0, tail_i - head_i)
+                # Upper-bound pointer span (DepositQueueOps._clean may unlink interior items).
                 deposit_queues.append(
                     {
                         "priority": priority,
                         "head": head_i,
                         "tail": tail_i,
-                        "queued_batches": span,
-                        "pointer_span": span,
+                        "queued_batches": max(0, tail_i - head_i),
                     }
                 )
 
@@ -1080,132 +1078,76 @@ class CSMClient:
                     f"Node operator {op_id} out of range (total operators: {total_ops})"
                 )
 
-            if (
-                "csm" in self._addresses
-                and "accounting" in self._addresses
-                and "fee_distributor" in self._addresses
-            ):
-                csm_addr = self._addresses["csm"]
-                acc_addr = self._addresses["accounting"]
-                fd_addr = self._addresses["fee_distributor"]
-                calls = [
-                    (csm_addr, encode_contract_call(csm, "getNodeOperator", [op_id])),
-                    (acc_addr, encode_contract_call(acc, "getBondSummary", [op_id])),
-                    (acc_addr, encode_contract_call(acc, "getClaimableBondShares", [op_id])),
-                    (acc_addr, encode_contract_call(acc, "getUnbondedKeysCount", [op_id])),
-                    (
-                        acc_addr,
-                        encode_contract_call(acc, "getUnbondedKeysCountToEject", [op_id]),
-                    ),
-                    (acc_addr, encode_contract_call(acc, "getBondCurveId", [op_id])),
-                    (acc_addr, encode_contract_call(acc, "getLockedBondInfo", [op_id])),
-                    (acc_addr, encode_contract_call(acc, "isLockExpired", [op_id])),
-                    (
-                        acc_addr,
-                        encode_contract_call(acc, "getNodeOperatorBondInfo", [op_id]),
-                    ),
-                    (fd_addr, encode_contract_call(fd, "distributedShares", [op_id])),
-                ]
-                mc_results = _multicall_chunked(
-                    w3, calls, chunk_size=len(calls), block_identifier=block_number
-                )
+            csm_addr = self._addresses["csm"]
+            acc_addr = self._addresses["accounting"]
+            fd_addr = self._addresses["fee_distributor"]
+            calls = [
+                (csm_addr, encode_contract_call(csm, "getNodeOperator", [op_id])),
+                (acc_addr, encode_contract_call(acc, "getBondSummary", [op_id])),
+                (acc_addr, encode_contract_call(acc, "getClaimableBondShares", [op_id])),
+                (acc_addr, encode_contract_call(acc, "getUnbondedKeysCount", [op_id])),
+                (
+                    acc_addr,
+                    encode_contract_call(acc, "getUnbondedKeysCountToEject", [op_id]),
+                ),
+                (acc_addr, encode_contract_call(acc, "getBondCurveId", [op_id])),
+                (acc_addr, encode_contract_call(acc, "getLockedBondInfo", [op_id])),
+                (acc_addr, encode_contract_call(acc, "isLockExpired", [op_id])),
+                (
+                    acc_addr,
+                    encode_contract_call(acc, "getNodeOperatorBondInfo", [op_id]),
+                ),
+                (fd_addr, encode_contract_call(fd, "distributedShares", [op_id])),
+            ]
+            mc_results = _multicall_chunked(
+                w3, calls, chunk_size=len(calls), block_identifier=block_number
+            )
 
-                # Core Accounting / CSModule / FeeDistributor subcalls [0..6, 9] MUST succeed;
-                # never coerce failed core reads to 0 (which could falsely report HEALTHY).
-                core_names = {
-                    0: "getNodeOperator",
-                    1: "getBondSummary",
-                    2: "getClaimableBondShares",
-                    3: "getUnbondedKeysCount",
-                    4: "getUnbondedKeysCountToEject",
-                    5: "getBondCurveId",
-                    6: "getLockedBondInfo",
-                    9: "distributedShares",
-                }
-                for idx_core, fn_label in core_names.items():
-                    ok_c, ret_c = mc_results[idx_core]
-                    if not ok_c or not ret_c:
-                        raise RuntimeError(f"{fn_label}({op_id}) failed in Multicall3")
+            # Core Accounting / CSModule / FeeDistributor subcalls [0..6, 9] MUST succeed;
+            # never coerce failed core reads to 0 (which could falsely report HEALTHY).
+            core_names = {
+                0: "getNodeOperator",
+                1: "getBondSummary",
+                2: "getClaimableBondShares",
+                3: "getUnbondedKeysCount",
+                4: "getUnbondedKeysCountToEject",
+                5: "getBondCurveId",
+                6: "getLockedBondInfo",
+                9: "distributedShares",
+            }
+            for idx_core, fn_label in core_names.items():
+                ok_c, ret_c = mc_results[idx_core]
+                if not ok_c or not ret_c:
+                    raise RuntimeError(f"{fn_label}({op_id}) failed in Multicall3")
 
-                no_data = parse_node_operator_tuple(
-                    abi_decode(NODE_OPERATOR_ABI_TYPES, mc_results[0][1])
-                )
-                current_bond_wei, required_bond_wei = (
-                    int(v) for v in abi_decode(["uint256", "uint256"], mc_results[1][1])
-                )
-                claimable_bond_shares = int(abi_decode(["uint256"], mc_results[2][1])[0])
-                unbonded_keys = int(abi_decode(["uint256"], mc_results[3][1])[0])
-                unbonded_to_eject = int(abi_decode(["uint256"], mc_results[4][1])[0])
-                curve_id = int(abi_decode(["uint256"], mc_results[5][1])[0])
-                locked_bond_wei, locked_until = (
-                    int(v) for v in abi_decode(["uint128", "uint128"], mc_results[6][1])
-                )
+            no_data = parse_node_operator_tuple(
+                abi_decode(NODE_OPERATOR_ABI_TYPES, mc_results[0][1])
+            )
+            current_bond_wei, required_bond_wei = (
+                int(v) for v in abi_decode(["uint256", "uint256"], mc_results[1][1])
+            )
+            claimable_bond_shares = int(abi_decode(["uint256"], mc_results[2][1])[0])
+            unbonded_keys = int(abi_decode(["uint256"], mc_results[3][1])[0])
+            unbonded_to_eject = int(abi_decode(["uint256"], mc_results[4][1])[0])
+            curve_id = int(abi_decode(["uint256"], mc_results[5][1])[0])
+            locked_bond_wei, locked_until = (
+                int(v) for v in abi_decode(["uint128", "uint128"], mc_results[6][1])
+            )
 
-                # Only optional CSM v3 subcalls [7, 8] fall back gracefully for legacy v2 modules.
-                ok7, ret7 = mc_results[7]
-                locked_expired = bool(abi_decode(["bool"], ret7)[0]) if ok7 and ret7 else False
+            # Only optional CSM v3 subcalls [7, 8] fall back gracefully for legacy v2 modules.
+            ok7, ret7 = mc_results[7]
+            locked_expired = bool(abi_decode(["bool"], ret7)[0]) if ok7 and ret7 else False
 
-                ok8, ret8 = mc_results[8]
-                if ok8 and ret8:
-                    bond_info = abi_decode(["uint256"] * 5, ret8)
-                    bond_debt_wei = int(bond_info[3])
-                    pending_shares_to_split = int(bond_info[4])
-                else:
-                    bond_debt_wei = 0
-                    pending_shares_to_split = 0
-
-                distributed_shares = int(abi_decode(["uint256"], mc_results[9][1])[0])
+            ok8, ret8 = mc_results[8]
+            if ok8 and ret8:
+                bond_info = abi_decode(["uint256"] * 5, ret8)
+                bond_debt_wei = int(bond_info[3])
+                pending_shares_to_split = int(bond_info[4])
             else:
-                no_data = parse_node_operator_tuple(
-                    csm.functions.getNodeOperator(op_id).call(block_identifier=block_number)
-                )
-                raw_bond = acc.functions.getBondSummary(op_id).call(block_identifier=block_number)
-                current_bond_wei, required_bond_wei = int(raw_bond[0]), int(raw_bond[1])
-                claimable_bond_shares = int(
-                    acc.functions.getClaimableBondShares(op_id).call(block_identifier=block_number)
-                )
-                unbonded_keys = int(
-                    acc.functions.getUnbondedKeysCount(op_id).call(block_identifier=block_number)
-                )
-                unbonded_to_eject = int(
-                    acc.functions.getUnbondedKeysCountToEject(op_id).call(
-                        block_identifier=block_number
-                    )
-                )
-                curve_id = int(
-                    acc.functions.getBondCurveId(op_id).call(block_identifier=block_number)
-                )
-                raw_lock = acc.functions.getLockedBondInfo(op_id).call(
-                    block_identifier=block_number
-                )
-                locked_bond_wei, locked_until = int(raw_lock[0]), int(raw_lock[1])
+                bond_debt_wei = 0
+                pending_shares_to_split = 0
 
-                try:
-                    locked_expired = bool(
-                        acc.functions.isLockExpired(op_id).call(block_identifier=block_number)
-                    )
-                except Exception as exc:
-                    if _is_contract_revert(exc):
-                        locked_expired = False
-                    else:
-                        raise
-
-                try:
-                    bond_info = acc.functions.getNodeOperatorBondInfo(op_id).call(
-                        block_identifier=block_number
-                    )
-                    bond_debt_wei = int(bond_info[3])
-                    pending_shares_to_split = int(bond_info[4])
-                except Exception as exc:
-                    if _is_contract_revert(exc):
-                        bond_debt_wei = 0
-                        pending_shares_to_split = 0
-                    else:
-                        raise
-
-                distributed_shares = int(
-                    fd.functions.distributedShares(op_id).call(block_identifier=block_number)
-                )
+            distributed_shares = int(abi_decode(["uint256"], mc_results[9][1])[0])
 
             excess_or_deficit_wei = current_bond_wei - required_bond_wei
             claimable_bond_wei = self._shares_to_wei(
@@ -1587,45 +1529,45 @@ class CSMClient:
             block_number = (
                 block_identifier if block_identifier is not None else int(w3.eth.block_number)
             )
-            total_ops = int(
-                csm.functions.getNodeOperatorsCount().call(block_identifier=block_number)
+            csm_addr = self._addresses["csm"]
+            acc_addr = self._addresses["accounting"]
+            fd_addr = self._addresses["fee_distributor"]
+            base_calls: list[tuple[str, bytes]] = [
+                (csm_addr, encode_contract_call(csm, "getNodeOperatorsCount", [])),
+                (fd_addr, encode_contract_call(fd, "treeCid", [])),
+                (fd_addr, encode_contract_call(fd, "treeRoot", [])),
+                (acc_addr, encode_contract_call(acc, "getClaimableBondShares", [op_id])),
+                (fd_addr, encode_contract_call(fd, "distributedShares", [op_id])),
+                (acc_addr, encode_contract_call(acc, "getNodeOperatorBondInfo", [op_id])),
+                (acc_addr, encode_contract_call(acc, "hasSplits", [op_id])),
+            ]
+            mc = _multicall_chunked(
+                w3, base_calls, chunk_size=len(base_calls), block_identifier=block_number
             )
+            if not mc[0][0] or not mc[0][1]:
+                raise RuntimeError("getNodeOperatorsCount() failed in Multicall3")
+            total_ops = int(abi_decode(["uint256"], mc[0][1])[0])
             if op_id >= total_ops:
                 raise _NonRetryableValidationError(
                     f"Node operator {op_id} out of range (total operators: {total_ops})"
                 )
+            for idx_req, label_req in (
+                (1, "treeCid"),
+                (2, "treeRoot"),
+                (3, "getClaimableBondShares"),
+                (4, "distributedShares"),
+            ):
+                if not mc[idx_req][0] or not mc[idx_req][1]:
+                    raise RuntimeError(f"{label_req}() failed in Multicall3")
 
-            tree_cid = str(fd.functions.treeCid().call(block_identifier=block_number)).strip()
-            onchain_root = _format_bytes32_hex(
-                fd.functions.treeRoot().call(block_identifier=block_number)
+            tree_cid = str(abi_decode(["string"], mc[1][1])[0]).strip()
+            onchain_root = _format_bytes32_hex(abi_decode(["bytes32"], mc[2][1])[0])
+            claimable_bond_shares = int(abi_decode(["uint256"], mc[3][1])[0])
+            distributed_shares = int(abi_decode(["uint256"], mc[4][1])[0])
+            pending_shares_to_split = (
+                int(abi_decode(["uint256"] * 5, mc[5][1])[4]) if mc[5][0] and mc[5][1] else 0
             )
-            claimable_bond_shares = int(
-                acc.functions.getClaimableBondShares(op_id).call(block_identifier=block_number)
-            )
-            distributed_shares = int(
-                fd.functions.distributedShares(op_id).call(block_identifier=block_number)
-            )
-            try:
-                bond_info = acc.functions.getNodeOperatorBondInfo(op_id).call(
-                    block_identifier=block_number
-                )
-                pending_shares_to_split = int(bond_info[4])
-            except Exception as exc:
-                if _is_contract_revert(exc):
-                    pending_shares_to_split = 0
-                else:
-                    raise
-
-            try:
-                has_splits = bool(
-                    acc.functions.hasSplits(op_id).call(block_identifier=block_number)
-                )
-            except Exception as exc:
-                if _is_contract_revert(exc):
-                    has_splits = False
-                else:
-                    raise
-
+            has_splits = bool(abi_decode(["bool"], mc[6][1])[0]) if mc[6][0] and mc[6][1] else False
             claimable_bond_wei = self._shares_to_wei(
                 steth, claimable_bond_shares, block_identifier=block_number
             )
@@ -1683,20 +1625,14 @@ class CSMClient:
                 unclaimed_shares = max(0, cum_shares - distributed_shares)
 
                 if unclaimed_shares > 0:
-
-                    def _convert_single_leaf(_w3: Web3, contracts: dict[str, Any]) -> int:
-                        try:
-                            return self._shares_to_wei(
-                                contracts["steth"], unclaimed_shares, block_identifier=pinned_block
-                            )
-                        except Exception as exc:
-                            if _is_block_state_unavailable(exc):
-                                return self._shares_to_wei(
-                                    contracts["steth"], unclaimed_shares, block_identifier="latest"
-                                )
-                            raise
-
-                    unclaimed_wei = self._call_with_failover(_convert_single_leaf)
+                    unclaimed_wei = self._call_with_failover(
+                        lambda _w3, c: _call_pinned_or_latest(
+                            lambda blk: self._shares_to_wei(
+                                c["steth"], unclaimed_shares, block_identifier=blk
+                            ),
+                            pinned_block,
+                        )
+                    )
 
                 warnings.append(
                     "Single-leaf Merkle tree has an empty proof; CSFeeDistributor "
@@ -1709,11 +1645,22 @@ class CSMClient:
                 ]
 
                 def _fetch_claimable(_w3: Web3, contracts: dict[str, Any]) -> tuple[int, int, int]:
-                    acc = contracts["accounting"]
-                    fd = contracts["fee_distributor"]
-                    steth = contracts["steth"]
-                    blk: int | str = pinned_block
-                    try:
+                    acc, fd, steth = (
+                        contracts["accounting"],
+                        contracts["fee_distributor"],
+                        contracts["steth"],
+                    )
+
+                    def _verify_root_unchanged() -> None:
+                        latest_root = _format_bytes32_hex(
+                            fd.functions.treeRoot().call(block_identifier="latest")
+                        )
+                        if latest_root.lower() != onchain_root.lower():
+                            raise RuntimeError(
+                                "FeeDistributor treeRoot changed during read; retry request."
+                            )
+
+                    def _call(blk: int | str) -> tuple[int, int, int]:
                         fees_to_distribute = int(
                             fd.functions.getFeesToDistribute(op_id, cum_shares, proof_bytes).call(
                                 block_identifier=blk
@@ -1728,31 +1675,10 @@ class CSMClient:
                             steth, fees_to_distribute, block_identifier=blk
                         )
                         return fees_to_distribute, claimable_combined, fees_wei
-                    except Exception as exc:
-                        if not _is_block_state_unavailable(exc):
-                            raise
-                        # Fallback to latest only if on-chain root has not rotated.
-                        latest_root = _format_bytes32_hex(
-                            fd.functions.treeRoot().call(block_identifier="latest")
-                        )
-                        if latest_root.lower() != onchain_root.lower():
-                            raise RuntimeError(
-                                "FeeDistributor treeRoot changed during read; retry request."
-                            ) from exc
-                        fees_to_distribute = int(
-                            fd.functions.getFeesToDistribute(op_id, cum_shares, proof_bytes).call(
-                                block_identifier="latest"
-                            )
-                        )
-                        claimable_combined = int(
-                            acc.functions.getClaimableRewardsAndBondShares(
-                                op_id, cum_shares, proof_bytes
-                            ).call(block_identifier="latest")
-                        )
-                        fees_wei = self._shares_to_wei(
-                            steth, fees_to_distribute, block_identifier="latest"
-                        )
-                        return fees_to_distribute, claimable_combined, fees_wei
+
+                    return _call_pinned_or_latest(
+                        _call, pinned_block, before_latest=_verify_root_unchanged
+                    )
 
                 unclaimed_shares, net_claimable_shares, unclaimed_wei = self._call_with_failover(
                     _fetch_claimable
@@ -1780,20 +1706,19 @@ class CSMClient:
 
             def _fetch_split_out(_w3: Web3, contracts: dict[str, Any]) -> int:
                 acc = contracts["accounting"]
-                try:
-                    transfers = acc.functions.getFeeSplitTransfers(op_id, splittable_shares).call(
-                        block_identifier=pinned_block
-                    )
-                except Exception as exc:
-                    if _is_contract_revert(exc):
-                        return 0
-                    if _is_block_state_unavailable(exc):
+
+                def _call(blk: int | str) -> int:
+                    try:
                         transfers = acc.functions.getFeeSplitTransfers(
                             op_id, splittable_shares
-                        ).call(block_identifier="latest")
-                    else:
+                        ).call(block_identifier=blk)
+                        return sum(int(t[1]) for t in transfers)
+                    except Exception as exc:
+                        if _is_contract_revert(exc):
+                            return 0
                         raise
-                return sum(int(t[1]) for t in transfers)
+
+                return _call_pinned_or_latest(_call, pinned_block)
 
             fee_split_out_shares = self._call_with_failover(_fetch_split_out)
 
@@ -1804,20 +1729,17 @@ class CSMClient:
                 "FeeSplits recipients and are excluded from operator total_claimable_shares."
             )
 
-        def _convert_total(_w3: Web3, contracts: dict[str, Any]) -> int:
-            try:
-                return self._shares_to_wei(
-                    contracts["steth"], total_claimable_shares, block_identifier=pinned_block
-                )
-            except Exception as exc:
-                if _is_block_state_unavailable(exc):
-                    return self._shares_to_wei(
-                        contracts["steth"], total_claimable_shares, block_identifier="latest"
-                    )
-                raise
-
         total_claimable_eth_wei = (
-            self._call_with_failover(_convert_total) if total_claimable_shares > 0 else 0
+            self._call_with_failover(
+                lambda _w3, c: _call_pinned_or_latest(
+                    lambda blk: self._shares_to_wei(
+                        c["steth"], total_claimable_shares, block_identifier=blk
+                    ),
+                    pinned_block,
+                )
+            )
+            if total_claimable_shares > 0
+            else 0
         )
 
         result: dict[str, Any] = {
@@ -2028,13 +1950,12 @@ class CSMClient:
         data = self._call_with_failover(_fetch)
         operator_summary: dict[str, Any] | None = None
         if op_id is not None:
-            try:
-                health = self.get_node_operator_health(op_id, block_identifier=data["block_number"])
-            except Exception as exc:
-                if _is_block_state_unavailable(exc):
-                    health = self.get_node_operator_health(op_id)
-                else:
-                    raise
+            health = _call_pinned_or_latest(
+                lambda blk: self.get_node_operator_health(
+                    op_id, block_identifier=blk if isinstance(blk, int) else None
+                ),
+                data["block_number"],
+            )
             operator_summary = {
                 "node_operator_id": op_id,
                 "health_status": health["health"]["status"],

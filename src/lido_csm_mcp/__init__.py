@@ -14,7 +14,7 @@ from .security import (
 )
 from .server import create_mcp_server, resolve_mode
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 __all__ = [
     "__version__",

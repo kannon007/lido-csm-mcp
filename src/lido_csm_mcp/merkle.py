@@ -1,4 +1,4 @@
-"""Hardened IPFS Merkle tree fetcher and full-tree OpenZeppelin standard-v1 verifier."""
+"""Hardened IPFS Merkle tree fetcher and OpenZeppelin standard-v1 full-tree verifier."""
 
 from __future__ import annotations
 
@@ -7,14 +7,13 @@ import json
 import logging
 import os
 import re
-import ssl
 import threading
 import time
 import urllib.parse
-import urllib.request
 from collections import OrderedDict
-from typing import Any, cast
+from typing import Any
 
+import requests
 from eth_abi import encode as abi_encode
 from web3 import Web3
 
@@ -39,6 +38,7 @@ _CIDV0_RE = re.compile(r"\AQm[1-9A-HJ-NP-Za-km-z]{44}\Z")
 _CIDV1_BASE32_RE = re.compile(r"\Ab[a-z2-7]{50,128}\Z")
 _BYTES32_HEX_RE = re.compile(r"\A0x[0-9a-fA-F]{64}\Z")
 
+# Cache keyed by (cid, expected_root_lower_or_none) so verified roots never cross-contaminate.
 _IPFS_CACHE: OrderedDict[tuple[str, str | None], dict[str, Any]] = OrderedDict()
 _IPFS_CACHE_LOCK = threading.Lock()
 
@@ -56,12 +56,11 @@ def validate_cid(cid: str) -> str:
     cleaned = cid.strip()
     if _CIDV0_RE.fullmatch(cleaned) or _CIDV1_BASE32_RE.fullmatch(cleaned):
         return cleaned
-    raise ValueError(f"Invalid IPFS CID: {sanitize_external_text(cleaned, max_len=80)!r}")
+    raise ValueError(f"Invalid IPFS CID: {sanitize_external_text(cid, max_len=80)!r}")
 
 
 def _is_non_global_ip_literal(host: str) -> bool:
     """Return True if ``host`` parses as an IP literal that is not globally routable."""
-    # Reject decimal/octal/hex integer IPv4 literals (e.g., 2130706433, 0x7f000001).
     if host.isascii() and (host.isdigit() or host.startswith(("0x", "0X"))):
         return True
     try:
@@ -74,7 +73,7 @@ def _is_non_global_ip_literal(host: str) -> bool:
 def validate_gateway_url(url_template: str, *, allow_loopback: bool = True) -> str:
     """Validate an IPFS gateway URL or template.
 
-    Allows ``https://`` URLs on public hosts (blocking non-global IP literals such as
+    Allows ``https://`` on public hosts (blocking non-global IP literals such as
     ``169.254.169.254``, RFC1918, IPv4-mapped IPv6, and integer IP literals), or
     ``http(s)://`` strictly for loopback hosts when ``allow_loopback=True``.
     """
@@ -91,13 +90,10 @@ def validate_gateway_url(url_template: str, *, allow_loopback: bool = True) -> s
     if not host:
         raise ValueError("IPFS gateway URL missing hostname")
 
-    is_loopback = host in _LOOPBACK_HOSTS
-    if is_loopback:
+    if host in _LOOPBACK_HOSTS:
         if not allow_loopback:
             raise ValueError("Disallowed redirect to loopback host from remote IPFS gateway")
-        if scheme in ("http", "https"):
-            return cleaned
-        raise ValueError(f"Disallowed IPFS gateway URL scheme: {scheme!r}")
+        return cleaned
 
     if _is_non_global_ip_literal(host):
         raise ValueError("Disallowed non-global IP address in IPFS gateway URL")
@@ -112,84 +108,80 @@ def validate_gateway_url(url_template: str, *, allow_loopback: bool = True) -> s
     )
 
 
-class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Hardened redirect handler preventing SSRF, scheme downgrade, and unbounded 3xx reads."""
-
-    max_redirections = MAX_REDIRECT_HOPS
-
-    def __init__(self, initial_url: str) -> None:
-        super().__init__()
-        parsed = urllib.parse.urlparse(initial_url)
-        self._initial_scheme = parsed.scheme.lower()
-        self._initial_is_loopback = (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        resolved = urllib.parse.urljoin(req.full_url, newurl)
-        parsed = urllib.parse.urlparse(resolved)
-        next_scheme = parsed.scheme.lower()
-
-        if self._initial_scheme == "https" and next_scheme != "https":
-            raise ValueError(f"Disallowed HTTPS-to-{next_scheme.upper()} redirect downgrade")
-
-        validate_gateway_url(resolved, allow_loopback=self._initial_is_loopback)
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
-
-    def http_error_302(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-    ) -> Any:
-        # Never call unbounded fp.read() on 3xx responses (prevents max_bytes OOM bypass).
-        if "location" in headers:
-            newurl = headers["location"]
-        elif "uri" in headers:
-            newurl = headers["uri"]
-        else:
-            return None
-
-        try:
-            fp.close()
-        except Exception:
-            pass
-
-        new_req = self.redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is None:
-            return None
-
-        visited: dict[str, int] = dict(getattr(req, "redirect_dict", {}))
-        if sum(visited.values()) >= self.max_redirections:
-            raise ValueError(f"IPFS redirect limit exceeded ({self.max_redirections} hops)")
-        visited[new_req.full_url] = visited.get(new_req.full_url, 0) + 1
-        cast(Any, new_req).redirect_dict = visited
-        return self.parent.open(new_req, timeout=req.timeout)
-
-    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+def _validate_redirect_target(
+    current_url: str,
+    location: str,
+    *,
+    initial_is_loopback: bool,
+) -> str:
+    """Resolve and validate a single HTTP 3xx redirect target against SSRF and downgrade."""
+    resolved = urllib.parse.urljoin(current_url, location)
+    cur_scheme = urllib.parse.urlparse(current_url).scheme.lower()
+    new_scheme = urllib.parse.urlparse(resolved).scheme.lower()
+    if cur_scheme == "https" and new_scheme != "https":
+        raise ValueError("Disallowed HTTPS-to-HTTP redirect downgrade on IPFS gateway")
+    return validate_gateway_url(resolved, allow_loopback=initial_is_loopback)
 
 
-def _build_safe_opener(initial_url: str) -> urllib.request.OpenerDirector:
-    """Build an explicit OpenerDirector supporting proxies while excluding File/FTP/Data."""
-    opener = urllib.request.OpenerDirector()
-    for handler in (
-        urllib.request.ProxyHandler(),
-        urllib.request.HTTPHandler(),
-        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
-        _SafeRedirectHandler(initial_url),
-        urllib.request.HTTPErrorProcessor(),
-        urllib.request.HTTPDefaultErrorHandler(),
-    ):
-        opener.add_handler(handler)
-    return opener
+def _fetch_url_bytes(url: str, *, timeout: int, max_bytes: int) -> bytes:
+    """Fetch bounded response bytes over HTTP(S) using ``requests`` with strict redirect checks.
+
+    Uses ``requests.Session`` (which natively honors system proxies and mounts only http/https
+    adapters) with ``allow_redirects=False`` and ``stream=True`` so 3xx responses are validated
+    hop-by-hop and closed without ever reading their bodies.
+    """
+    initial_host = (urllib.parse.urlparse(url).hostname or "").lower()
+    initial_is_loopback = initial_host in _LOOPBACK_HOSTS
+    deadline_budget = max(float(timeout) * 2.0, 15.0)
+    deadline = time.monotonic() + deadline_budget
+    current_url = url
+
+    with requests.Session() as session:
+        for hop in range(MAX_REDIRECT_HOPS + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"IPFS response exceeded total deadline ({deadline_budget:.0f}s)"
+                )
+            req_timeout = min(float(timeout), remaining)
+
+            with session.get(
+                current_url,
+                headers={"User-Agent": "lido-csm-mcp/0.4"},
+                timeout=(req_timeout, req_timeout),
+                allow_redirects=False,
+                stream=True,
+            ) as resp:
+                if 300 <= resp.status_code < 400:
+                    location = resp.headers.get("Location") or resp.headers.get("URI")
+                    if not location:
+                        raise ValueError(
+                            f"IPFS redirect ({resp.status_code}) missing Location header"
+                        )
+                    if hop >= MAX_REDIRECT_HOPS:
+                        raise ValueError(f"IPFS redirect limit exceeded ({MAX_REDIRECT_HOPS} hops)")
+                    current_url = _validate_redirect_target(
+                        current_url, location, initial_is_loopback=initial_is_loopback
+                    )
+                    continue
+
+                resp.raise_for_status()
+                buf = bytearray()
+                for chunk in resp.iter_content(chunk_size=_CHUNK_SIZE):
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(
+                            f"IPFS response exceeded total deadline ({deadline_budget:.0f}s)"
+                        )
+                    if not chunk:
+                        continue
+                    if len(buf) + len(chunk) > max_bytes:
+                        raise ValueError(
+                            f"IPFS response exceeded max_bytes limit ({max_bytes} bytes)"
+                        )
+                    buf.extend(chunk)
+                return bytes(buf)
+
+    raise ValueError(f"IPFS redirect limit exceeded ({MAX_REDIRECT_HOPS} hops)")
 
 
 def _normalize_bytes32_hex(value: Any, label: str = "hash") -> str:
@@ -201,30 +193,30 @@ def _normalize_bytes32_hex(value: Any, label: str = "hash") -> str:
     return normalized
 
 
-def _parse_bytes32(value: str) -> bytes:
-    if not isinstance(value, str):
-        raise ValueError(f"Expected 32-byte hex string, got {type(value).__name__}")
-    normalized = (
-        "0x" + value[2:]
-        if value.startswith(("0x", "0X"))
-        else ("0x" + value if len(value) == 64 else value)
-    )
+def _parse_bytes32(hex_str: str) -> bytes:
+    """Strictly parse a 32-byte hex string (rejects embedded whitespace and bad lengths)."""
+    if not isinstance(hex_str, str):
+        raise ValueError(f"Invalid 32-byte hex string: expected str, got {type(hex_str).__name__}")
+    raw = hex_str.strip()
+    if raw.startswith(("0x", "0X")):
+        normalized = "0x" + raw[2:]
+    else:
+        normalized = "0x" + raw
     if not _BYTES32_HEX_RE.fullmatch(normalized):
-        raise ValueError("Invalid 32-byte hex value")
-    decoded = bytes.fromhex(normalized[2:])
-    if len(decoded) != 32:
-        raise ValueError("Invalid 32-byte hex decoded length")
-    return decoded
+        raise ValueError("Invalid 32-byte hex string: must match ^0x[0-9a-fA-F]{64}$")
+    parsed = bytes.fromhex(normalized[2:])
+    if len(parsed) != 32:
+        raise ValueError(f"Expected 32 bytes, got {len(parsed)}")
+    return parsed
 
 
 def _hash_sorted_pair(a: bytes, b: bytes) -> bytes:
-    if a <= b:
-        return bytes(Web3.keccak(a + b))
-    return bytes(Web3.keccak(b + a))
+    left, right = (a, b) if a <= b else (b, a)
+    return bytes(Web3.keccak(left + right))
 
 
 def hash_oz_leaf(node_operator_id: int, cumulative_fee_shares: int) -> bytes:
-    """Compute OpenZeppelin StandardMerkleTree double-keccak leaf hash for (uint256, uint256)."""
+    """Compute the OpenZeppelin standard-v1 double-keccak leaf hash."""
     if isinstance(node_operator_id, bool) or not isinstance(node_operator_id, int):
         raise ValueError(f"node_operator_id must be an int, got {type(node_operator_id).__name__}")
     if node_operator_id < 0 or node_operator_id > UINT256_MAX:
@@ -286,13 +278,10 @@ def validate_merkle_tree_structure(
 ) -> tuple[list[str], list[dict[str, Any]], str]:
     """Validate OpenZeppelin standard-v1 Merkle tree structure and full cryptographic integrity.
 
-    When ``verify_integrity=True`` (default), verifies:
-    - Every ``tree[i]`` is canonical 32-byte hex;
-    - Every internal node ``i`` satisfies ``tree[i] == sorted_keccak(tree[2*i+1], tree[2*i+2])``;
-    - Every entry in ``values`` has unique ``node_operator_id``, unique leaf ``treeIndex``
-      in ``[(len(tree)-1)//2, len(tree)-1]``, and ``hash_oz_leaf == tree[treeIndex]``.
-    This prevents compromised gateways from forging non-membership ("0 rewards") or
-    poisoning the IPFS cache by copying only ``tree[0] == onchain_root``.
+    When ``verify_integrity=True`` (default), verifies every ``tree[i]`` as canonical 32-byte
+    hex, every internal node bottom-up, unique ``node_operator_id`` and leaf ``treeIndex``
+    bijection, and ``hash_oz_leaf == tree[treeIndex]`` for every leaf — preventing forged
+    non-membership payloads and IPFS cache poisoning.
     """
     if not isinstance(tree_data, dict):
         raise ValueError("Merkle tree JSON must be a JSON object")
@@ -414,30 +403,12 @@ def fetch_merkle_tree_json(
         formatted = validated_template.replace("{cid}", clean_cid)
         urls.append(validate_gateway_url(formatted))
 
-    last_err: str = "no gateway attempted"
-    total_deadline_budget = max(float(timeout) * 2.0, 15.0)
+    last_err = "no gateway attempted"
     for url in urls:
         safe_url = redact_url(url)
         try:
-            opener = _build_safe_opener(url)
-            req = urllib.request.Request(url, headers={"User-Agent": "lido-csm-mcp/0.4"})
-            deadline = time.monotonic() + total_deadline_budget
-            with opener.open(req, timeout=timeout) as resp:
-                buf = bytearray()
-                while True:
-                    if time.monotonic() > deadline:
-                        raise TimeoutError(
-                            f"IPFS response exceeded total deadline ({total_deadline_budget:.0f}s)"
-                        )
-                    chunk = resp.read(_CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    if len(buf) + len(chunk) > max_bytes:
-                        raise ValueError(
-                            f"IPFS response exceeded max_bytes limit ({max_bytes} bytes)"
-                        )
-                    buf.extend(chunk)
-            data = json.loads(buf.decode("utf-8"))
+            raw_bytes = _fetch_url_bytes(url, timeout=timeout, max_bytes=max_bytes)
+            data = json.loads(raw_bytes.decode("utf-8"))
             validate_merkle_tree_structure(
                 data, expected_root=norm_expected_root, verify_integrity=True
             )
@@ -473,10 +444,8 @@ def extract_oz_merkle_proof(
 
     match_idx: int | None = None
     match_shares: int | None = None
-
     for entry in values:
-        entry_op_id = _parse_non_negative_int(entry["value"][0], "node_operator_id")
-        if entry_op_id == node_operator_id:
+        if _parse_non_negative_int(entry["value"][0], "node_operator_id") == node_operator_id:
             match_idx = _parse_non_negative_int(entry["treeIndex"], "treeIndex")
             match_shares = _parse_non_negative_int(entry["value"][1], "cumulative_fee_shares")
             break
@@ -491,24 +460,14 @@ def extract_oz_merkle_proof(
             "locally_verified": False,
         }
 
-    if match_idx >= len(tree) or (2 * match_idx + 1) < len(tree):
-        raise ValueError(f"treeIndex {match_idx} is not a leaf node in Merkle tree")
-
-    leaf_hash = hash_oz_leaf(node_operator_id, match_shares)
-    if _parse_bytes32(tree[match_idx]) != leaf_hash:
-        raise ValueError(
-            f"Leaf hash mismatch for node_operator_id={node_operator_id} at treeIndex={match_idx}"
-        )
-
     proof: list[str] = []
     idx = match_idx
     while idx > 0:
         sibling_idx = idx + 1 if idx % 2 == 1 else idx - 1
-        if sibling_idx >= len(tree):
-            raise ValueError(f"Malformed Merkle tree: sibling index {sibling_idx} out of bounds")
         proof.append(_normalize_bytes32_hex(tree[sibling_idx], label="proof sibling"))
         idx = (idx - 1) // 2
 
+    leaf_hash = hash_oz_leaf(node_operator_id, match_shares)
     if not verify_oz_merkle_proof(leaf_hash, proof, tree_root):
         raise ValueError(
             f"Local Merkle proof verification failed for node_operator_id={node_operator_id}"
