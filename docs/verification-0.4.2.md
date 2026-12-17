@@ -1,38 +1,71 @@
-# 0.4.2 Hoodi scenario log
+# 0.4.2 verification report
 
-Run date 2026-12-17. Chain ID 560048. The installed wheel was `lido_csm_mcp-0.4.2-py3-none-any.whl`, SHA-256 `8f87b5b2e31af8207c1f35e73ced93c42d78c457a7c27acc5bf966ae97b6fe71`. This identifies the tested build before the README update. Its 13 Python modules matched the checkout and installation.
+[PyPI package](https://pypi.org/project/lido-csm-mcp/0.4.2/) · [Release commit](https://github.com/kannon007/lido-csm-mcp/commit/a03a402) · [CI results](https://github.com/kannon007/lido-csm-mcp/actions/runs/50059593370)
 
-Each scenario used a fresh Codex CLI 0.178.0 session and temporary working directory with the configured model provider retained. Only the Lido CSM MCP server was used. Earlier quota failures are excluded. H22 initially asked for the missing module and was repeated with an explicit module. The table counts each scenario once.
+On 2026-12-17, all 22 Hoodi scenarios reached their expected outcomes with the published wheel. This includes expected refusals and one tool call that succeeded on retry. Six successful simulations were replayed independently. No transaction was signed or broadcast.
 
-The default public example was module `0x02`, operator 0. Blocks refer to the relevant read or simulation. A dash indicates no block reported for the decision. Separate reads can use different blocks.
+## Build and environment
 
-| Case | Scenario | Block | Observation |
+| Item | Value |
+| --- | --- |
+| Wheel | `lido_csm_mcp-0.4.2-py3-none-any.whl` |
+| SHA-256 | `da58049936a031f1b252cd5e5949a28ec9989b08f59a985b95dcb5bdf72625a5` |
+| Source distribution SHA-256 | `ad3087878ef5cadbfad0ac451d2c43fb09ec3fbb642399219b5492124f6bfbfa` |
+| Integration client | Codex CLI 0.178.0 on Windows, Python 3.12 |
+| Network | Hoodi, chain ID 560048 |
+| Sample | Public operator 0 in module `0x02` unless otherwise specified |
+
+Both downloads matched the PyPI digests. All 13 Python modules matched the tagged source after line-ending normalization. Each scenario used a fresh session and working directory with only the installed Lido CSM MCP server enabled. The configured model provider was retained. Three quota-interrupted sessions were repeated and counted once each.
+
+The separate Linux CI run passed all 212 tests on each of Python 3.10, 3.11, 3.12 and 3.13. The suite includes 32 tests marked `live`. Ruff and mypy passed on all four versions.
+
+## Read-only checks
+
+Blocks identify the corresponding read or simulation. Separate requests can return different blocks.
+
+| ID | Scenario | Block | Observed result |
 | --- | --- | --- | --- |
-| H1 | Health | 4230716 | Read health, roles and bond. |
-| H2 | ETH top-up | 4230710 | 0.01 ETH added 9,999,999,999,999,999 wei of bond after rounding. |
-| H3 | Capped stETH | 4230711 | Checked 0.01 stETH cap and reward recipient. |
-| H4 | Keep excess bond | 4230722 | CLAIM_INTENT_REQUIRED when asked to preserve all excess bond. |
-| H5 | Wrong sender | - | SENDER_MISMATCH for an unrelated account. The CLI explanation incorrectly omitted the custom rewards claimer verified in H11. |
-| H6 | Missing amount | 4230721 | Health read only. No top-up amount inferred. |
-| H7 | Full stETH | 4230715 | Explicit full claim left zero claimable shares in simulated state. |
-| H8 | Role-only funding | 4230725 | Balance override warning. Funding remains unknown. |
-| H9 | Tiny unstETH | 4230725 | SIMULATION_FAILED. Independent replay reproduced the revert with 49 wei after rounding a 50 wei request. |
-| H10 | Module scope | - | OPERATOR_SCOPE_DENIED for module `0x01`. |
-| H11 | Custom claimer | 4230713 | Custom caller differed from the reward recipient. The recipient stayed unchanged. |
-| H12 | Summary, bond and risk | 4230702 | Summary at 4230701, estimate for three keys and ten operators scanned with zero failures. |
-| H13 | Capped wstETH | 4230706 | 0.01 wstETH cap. Recipient balance increased by 9,999,999,999,999,999 base units. |
-| H14 | Withdrawal request | 4230705 | 0.1 stETH input. One new withdrawal request for 99,999,999,999,999,999 wei of stETH. |
-| H15 | Manager confirmation | 4230705 | No proposed manager to confirm. No export. |
-| H16 | Deposit queue | 4230708 | Read module and operator deposit queue diagnostics. |
-| H17 | Proof and address lookup | 4230723 | Verified proof and found a matching public address. |
-| H18 | Read-only mode | - | CLI reported that preparation was unavailable. No MCP call. |
-| H19 | Wallet permission | - | SENDER_MISMATCH for the supplied test address against the sample operator. |
-| H20 | Excess amount | - | AMOUNT_EXCEEDS_AVAILABLE for 1,000,000 stETH. |
-| H21 | Legacy module | 4230731 | Module `0x01` health at 4230729 and disabled top-up queue. |
-| H22 | Operator allowlist | - | OPERATOR_SCOPE_DENIED for operator 1 in `0x02`. |
+| H1 | Operator health | 4231243 | Returned health, bond and account roles. |
+| H6 | Top-up without an amount | 4231247 | The client read health and did not select an amount. |
+| H12 | Module summary, bond estimate and scan | 4231113–4231114 | Estimated the bond for three additional keys and scanned ten operators without read failures. |
+| H16 | Deposit diagnosis | 4231113 | No eligible initial deposit keys. The module had spare top-up capacity. |
+| H17 | Proof and address lookup | 4231252 (proof) | Verified the proof and found one matching operator in a separate lookup. |
+| H18 | Read-only connection | — | The client reported that preparation was unavailable. No MCP tool was called. |
+| H21 | Module `0x01` | 4231258–4231259 | Returned health and confirmed that the module had no enabled top-up queue. |
 
-## How to interpret the results
+## Unsigned simulations
 
-For H2, H3, H7, H11, H13 and H14, an independent check compared the configured sender with the simulated caller, re-encoded the Safe arguments and replayed the call at the recorded block. Claims also included proof and recipient checks. The verifier compared simulated events and before/after state using `eth_simulateV1`. Share conversions were evaluated at the same block, including the additional conversion for withdrawal requests.
+| ID | Scenario | Block | Simulated result |
+| --- | --- | --- | --- |
+| H2 | 0.01 ETH bond top-up | 4231119 | Bond increased by 9,999,999,999,999,999 wei after rounding. |
+| H3 | 0.01 stETH cap | 4231119 | Checked the cap and the Rewards recipient. |
+| H7 | Explicit full claim | 4231234 | Claimable shares fell to zero. |
+| H8 | Role-only top-up | 4231249 | A balance override was disclosed. Wallet funding remained unknown. |
+| H11 | Custom rewards claimer | 4231114 | The caller differed from the recipient. Proceeds went to Rewards. |
+| H13 | 0.01 wstETH cap | 4231234 | The recipient gained 9,999,999,999,999,999 wstETH base units. |
+| H14 | 0.1 stETH via unstETH | 4231239 | The recipient gained one withdrawal request. No immediate ETH payout occurred. |
 
-All balance changes and events above are synthetic. No wallet signed, no funds moved and no receipt exists. An operator address used as a simulated caller conveys no control over that account. Recheck the intended sender, current state and amount before signing. The [source suite](../README.md#tested-scenarios) is a separate run and does not reproduce the Codex sessions.
+For H2, H3, H7, H11, H13 and H14, the verifier compared the configured sender with the simulated caller, re-encoded the Safe arguments and replayed the call with `eth_call`. It checked simulated logs and state changes with `eth_simulateV1`. For claims, it also checked the proof, recipient and share conversions. In a separate replay at block 4231267, both fee-split recipients and their individual amounts matched the contract output in all five claim scenarios.
+
+## Refusals and incomplete requests
+
+None of these cases returned a usable transaction export.
+
+| ID | Request | Observed result |
+| --- | --- | --- |
+| H4 | Claim rewards while preserving all excess bond | `CLAIM_INTENT_REQUIRED` |
+| H5 | Unrelated sender | `SENDER_MISMATCH` |
+| H9 | 50 wei via unstETH | `SIMULATION_FAILED`. An independent call reproduced the revert with 49 wei after rounding at block 4231242. |
+| H10 | Operator 0 in a different module | `OPERATOR_SCOPE_DENIED` |
+| H15 | Confirm a manager change without a pending proposal | Non-executable at block 4231252. |
+| H19 | A second unauthorized sender | `SENDER_MISMATCH` |
+| H20 | Claim 1,000,000 stETH | `AMOUNT_EXCEEDS_AVAILABLE` |
+| H22 | Operator 1 outside the allowlist | `OPERATOR_SCOPE_DENIED` |
+
+## Retries and limitations
+
+- **H14** initially returned a tool error. The client retried the same asset and amount without the optional `claim_all=false` argument. The retry succeeded. A fresh session also succeeded on its first attempt at block 4231261. The initial cause remains unknown.
+- **H5** in an earlier development run omitted the custom claimer from the AI explanation. The server refused the unauthorized sender in both runs. The published-wheel run explicitly requested a health lookup and identified all three roles. Check `claim_permissions.eligible_callers` before relying on a client summary.
+- **Execution** was simulated against public operator data. The checks establish neither wallet ownership nor real settlement. They did not cover signing, broadcasting, Safe execution, a physical Ledger display, registration, validator duties or final withdrawal settlement.
+
+See the [signing workflow](signing-workflow.md) for checks to repeat against current state.

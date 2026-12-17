@@ -1,166 +1,184 @@
-# MCP Client Configuration Guide
+# Configure an MCP client
 
-`lido-csm-mcp` speaks standard **Model Context Protocol (MCP) over `stdio`** and works with Claude Desktop, Cursor, OpenAI Codex, and the MCP Inspector.
+Connect your client to `lido-csm-mcp` over standard input and output (stdio). Start in read-only mode to inspect a module without connecting a wallet.
 
-## Choosing a Mode
+If you only need one report, use the [operator CLI](operator-faq.md) directly.
 
-- **`--mode read-only` (Default for on-demand checks)**: Registers only the **7 Part 1 inspection tools**. Part 2 unsigned transaction builders are completely disabled at startup.
-- **`--mode full` (Opt-In Ops Preparation)**: Registers all 7 Part 1 tools plus the 3 Part 2 non-custodial unsigned transaction builders (annotated `readOnlyHint=False, destructiveHint=True`). Every prepared target is verified against the hard-pinned `LidoLocator`, and introducing new handover addresses (`propose`/`change`) remains **CLI-only** to prevent indirect prompt injection.
+## Before you start
 
-## Environment Variables
+1. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and verify that your client can run `uvx`.
+2. Check the package version in a terminal.
 
-| Variable | Required | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `ETH_RPC_URL` | No | Public Mainnet fallback pool | Explicit Ethereum execution RPC URL (when set, Mainnet public RPCs are never silently appended; API keys are redacted from tool outputs and logs). |
-| `LIDO_CSM_MODE` | No | `read-only` | Server/CLI mode (`read-only` or `full`). Overridden by `--mode`. |
-| `LIDO_CSM_ADDRESS` | No | unset | Explicitly configured module. In 0.4.2, requests with an operator ID require this setting or a module argument. Module-wide calls and the CLI retain the 0x01 fallback. |
-| `LIDO_CSM_OPERATOR_IDS` | No | *(unrestricted)* | Optional comma-separated allowlist of permitted Node Operator IDs for Part 2 transaction builders (e.g. `0,1`). Overridden by `--allowed-operators`. |
-| `LIDO_CSM_SENDER` | No | unset | Public sending account or Safe address. Set this in the server environment. Without it, simulations use a role address and cannot verify your wallet. |
-| `LIDO_CSM_OPERATOR_SCOPES` | No | unset | Restrict transactions to a comma-separated list such as `1:0x02:0,560048:0x01:34`. Each entry binds chain, module alias or full address, and ID. Both numeric and scoped allowlists must permit a request when set. |
-| `LIDO_LOCATOR_ADDRESS` | No | Hard-pinned on Mainnet/Hoodi | Explicit `LidoLocator` override ONLY for custom/local devnets (Mainnet `1` and Hoodi `560048` always use official hard-pinned addresses). |
-| `IPFS_GATEWAY_URL` | No | Pinata / w3s.link / ipfs.io | Optional primary IPFS gateway (`https://...` or loopback `http://127.0.0.1:...`). |
+   ```bash
+   uvx lido-csm-mcp@0.4.2 --version
+   ```
 
----
+3. Choose your client and add its configuration. Restart the server after changing any settings.
 
-## Choosing a module in 0.4.2
+[OpenAI Codex CLI](#openai-codex-cli) · [Claude Desktop](#claude-desktop) · [Cursor](#cursor) · [MCP Inspector](#mcp-inspector-interactive-local-testing)
 
-Confirm the network, module and operator ID together. The configured RPC selects the network. Aliases select a module on that network. An ID alone is ambiguous. If the tool returns `MODULE_REQUIRED`, ask for the missing context before retrying. For `MODULE_NETWORK_MISMATCH`, check the RPC and full address. Never retry on a different chain without the user's direction.
+The examples use Ethereum Mainnet (`1`) and module `0x02`. For another network, see [Choose a module](#choosing-a-module-in-042). If you already installed the package, use `lido-csm-mcp` as the command and remove `lido-csm-mcp@0.4.2` from the arguments.
 
-MCP results identify the module source as `EXPLICIT`, `CONFIGURED` or `DEFAULT`. This describes the request, not account ownership. A configured module can be overridden by an explicit module. An ID allowlist alone cannot distinguish two modules with the same operator ID.
+## Choosing a mode
+
+| Mode | Tools available |
+| --- | --- |
+| `read-only` (default) | Seven inspection tools. The server omits all transaction builders. |
+| `full` | The same seven tools plus three builders for unsigned bond top-ups, claims, and address handovers. |
+
+Neither mode signs or broadcasts transactions. Never put a private key or recovery phrase in a prompt, configuration file, or environment variable. To prepare a transaction, [limit the builder to your operator](#limit-transaction-preparation-to-one-operator) first.
+
+## OpenAI Codex CLI
+
+Add the following entry to [`~/.codex/config.toml`](https://developers.openai.com/codex/mcp/).
+
+```toml
+[mcp_servers.lido_csm]
+command = "uvx"
+args = ["lido-csm-mcp@0.4.2", "--mode", "read-only"]
+
+[mcp_servers.lido_csm.env]
+ETH_RPC_URL = "https://ethereum-rpc.publicnode.com"
+LIDO_CSM_ADDRESS = "0x02"
+```
+
+Try a [read-only prompt](#read-only-checks). Codex applies its own [approval policy](https://developers.openai.com/codex/cli/reference/) independently of the server mode. If a client blocks a builder, review the request interactively. Do not reconstruct a transaction from a balance query.
 
 ## Claude Desktop
 
-Edit `claude_desktop_config.json`:
-
 ### Read-only checks (default)
 
-```json
-{
-  "mcpServers": {
-    "lido-csm": {
-      "command": "lido-csm-mcp",
-      "args": ["--mode", "read-only"],
-      "env": {
-        "ETH_RPC_URL": "https://ethereum-rpc.publicnode.com"
-      }
-    }
-  }
-}
-```
-
-### Scoped Full Ops Preparation (via `uvx` or `python -m`)
-
-For these opt-in examples, replace `YOUR_OPERATOR_ID` with your numeric operator ID. An allowlist limits the IDs a builder will accept. It does not prove ownership. The `uvx` example runs the published package. For development features use the Python environment where you installed this checkout.
+Add the `lido-csm` entry to `claude_desktop_config.json`. If you already have an `mcpServers` object, keep your other entries.
 
 ```json
 {
   "mcpServers": {
     "lido-csm": {
       "command": "uvx",
-      "args": ["lido-csm-mcp", "--mode", "full"],
+      "args": ["lido-csm-mcp@0.4.2", "--mode", "read-only"],
       "env": {
         "ETH_RPC_URL": "https://ethereum-rpc.publicnode.com",
-        "LIDO_CSM_OPERATOR_IDS": "YOUR_OPERATOR_ID"
+        "LIDO_CSM_ADDRESS": "0x02"
       }
     }
   }
 }
 ```
 
-Using `python -m lido_csm_mcp`:
+## Cursor
+
+Use the [same JSON configuration](#read-only-checks-default) in `.cursor/mcp.json` for one project or `~/.cursor/mcp.json` for all projects. Keep private RPC credentials out of shared project files.
+
+## MCP Inspector (interactive local testing)
+
+If you have Node.js and `npx`, launch the [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector) with the read-only server.
+
+```bash
+npx @modelcontextprotocol/inspector uvx lido-csm-mcp@0.4.2 --mode read-only
+```
+
+Connect using stdio, list the tools, and confirm that seven inspection tools are registered. Call `get_csm_module_summary` with `{"module":"0x02"}`. Check the returned `chain_id` and `block_number`.
+
+## Choosing a module in 0.4.2
+
+The RPC endpoint selects the network. A module alias (`0x01` or `0x02`) resolves on that network. For [Hoodi](operator-faq.md#how-do-i-check-hoodi), switch to a Hoodi execution RPC and verify that `chain_id` is `560048`.
+
+An operator ID is unique only within its network and module. The `module_source` field records how the server selected the module.
+
+| Source | How the request was resolved |
+| --- | --- |
+| `EXPLICIT` | The tool's `module` argument takes precedence over the server configuration. |
+| `CONFIGURED` | The server used `LIDO_CSM_ADDRESS`. |
+| `DEFAULT` | A module-wide request used `0x01`. Operator-specific MCP requests need an explicit or configured module. |
+
+The CLI retains its `0x01` fallback. Setting a default module does not restrict which modules a caller can request.
+
+<a id="scoped-full-ops-preparation-via-uvx-or-python--m"></a>
+
+## Limit transaction preparation to one operator
+
+Use full mode only when you want to review an unsigned transaction. In the examples below, replace `YOUR_OPERATOR_ID` with your numeric operator ID and `PUBLIC_SENDER_ADDRESS` with the public address of the account or Safe that will send the transaction.
+
+The scope `1:0x02:YOUR_OPERATOR_ID` restricts the builders to that Mainnet operator in `0x02`. A scope controls access to the builder. It cannot establish wallet ownership or contract permissions.
+
+### Codex configuration
+
+Replace the read-only entry with this configuration.
+
+```toml
+[mcp_servers.lido_csm]
+command = "uvx"
+args = ["lido-csm-mcp@0.4.2", "--mode", "full"]
+
+[mcp_servers.lido_csm.env]
+ETH_RPC_URL = "https://ethereum-rpc.publicnode.com"
+LIDO_CSM_ADDRESS = "0x02"
+LIDO_CSM_OPERATOR_SCOPES = "1:0x02:YOUR_OPERATOR_ID"
+LIDO_CSM_SENDER = "PUBLIC_SENDER_ADDRESS"
+```
+
+### Claude Desktop and Cursor configuration
 
 ```json
 {
   "mcpServers": {
     "lido-csm": {
-      "command": "python",
-      "args": ["-m", "lido_csm_mcp", "--mode", "full", "--allowed-operators", "YOUR_OPERATOR_ID"],
+      "command": "uvx",
+      "args": ["lido-csm-mcp@0.4.2", "--mode", "full"],
       "env": {
-        "ETH_RPC_URL": "https://ethereum-rpc.publicnode.com"
+        "ETH_RPC_URL": "https://ethereum-rpc.publicnode.com",
+        "LIDO_CSM_ADDRESS": "0x02",
+        "LIDO_CSM_OPERATOR_SCOPES": "1:0x02:YOUR_OPERATOR_ID",
+        "LIDO_CSM_SENDER": "PUBLIC_SENDER_ADDRESS"
       }
     }
   }
 }
 ```
 
----
+All three MCP builders require `expected_chain_id`. Top-ups require an exact ETH amount. Omitting the amount on a claim returns a preview. Set `claim_all=true` only when the operator explicitly wants to withdraw all available funds, including excess bond.
 
-## Cursor
+The MCP server does not export shell commands. Proposing or changing a handover address requires the local CLI. Review the [signing workflow](signing-workflow.md) before using any exported transaction.
 
-Add this read-only server to `.cursor/mcp.json` or `~/.cursor/mcp.json`. To enable transaction preparation instead, use one of the scoped full-mode examples above.
+## Environment variables
 
-```json
-{
-  "mcpServers": {
-    "lido-csm-readonly": {
-      "command": "lido-csm-mcp",
-      "args": ["--mode", "read-only"],
-      "env": {
-        "ETH_RPC_URL": "https://ethereum-rpc.publicnode.com"
-      }
-    }
-  }
-}
-```
+All settings are optional. Set them in the server environment, then restart the server.
 
----
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `ETH_RPC_URL` | Public Mainnet RPC pool | Selects the execution RPC. An explicit URL disables the default pool. |
+| `LIDO_CSM_MODE` | `read-only` | Selects the server or CLI mode. The `--mode` flag takes precedence. |
+| `LIDO_CSM_ADDRESS` | Unset | Sets a module alias or full contract address. An explicit module takes precedence. |
+| `LIDO_CSM_OPERATOR_IDS` | Unrestricted | Allows comma-separated numeric IDs, such as `0,1`, across modules. The `--allowed-operators` flag takes precedence. |
+| `LIDO_CSM_OPERATOR_SCOPES` | Unrestricted | Allows comma-separated `chain:module:operator` entries. The module can be an alias or full address. If both allowlists are configured, both must permit the request. |
+| `LIDO_CSM_SENDER` | Unset | Simulates from the configured public account or Safe. Without it, a role-based simulation cannot verify your wallet or funding. |
+| `LIDO_LOCATOR_ADDRESS` | Pinned on Mainnet and Hoodi | Supplies a locator for custom networks. Mainnet and Hoodi always use their pinned locators. |
+| `IPFS_GATEWAY_URL` | Pinata, w3s.link, ipfs.io | Sets a primary HTTPS gateway. HTTP is permitted only on loopback. |
 
-## OpenAI Codex CLI
+## Troubleshooting
 
-Add to `~/.codex/config.toml`:
-
-```toml
-[mcp_servers.lido_csm]
-command = "lido-csm-mcp"
-args = ["--mode", "read-only"]
-
-[mcp_servers.lido_csm.env]
-ETH_RPC_URL = "https://ethereum-rpc.publicnode.com"
-```
-
-To enable Part 2 unsigned transaction preparation, switch to `args = ["--mode", "full"]` and set `LIDO_CSM_OPERATOR_IDS = "<your-id>"`.
-
-In 0.4.2, specify the intended network and module. All three builders require `expected_chain_id`. For claims, a missing amount returns an intent preview unless `claim_all=true` explicitly includes excess bond. Ask the operator before choosing a full claim. Top-ups require an exact ETH amount. The MCP server never exports shell commands.
-
-Stop on `OPERATOR_SCOPE_DENIED` or `CHAIN_MISMATCH`. Never try a substitute ID or module. On `CLAIM_INTENT_CONFLICT` or `AMOUNT_EXCEEDS_AVAILABLE`, ask the user to review their request.
-
-Full mode exposes unsigned builders. Codex also applies its own approval policy. Use an interactive session to review the requested tool, module and operator. Non-interactive sessions with approvals disabled may block the call. A blocked request produces no transaction. A read-only balance query cannot replace that payload. See the [Codex CLI reference](https://developers.openai.com/codex/cli/reference/) for review modes.
-
----
-
-## MCP Inspector (Interactive Local Testing)
-
-Inspect registered tools, schemas, and live tool outputs in the browser:
-
-```bash
-# Default fail-closed read-only mode (7 Part 1 tools)
-npx @modelcontextprotocol/inspector lido-csm-mcp
-
-# Full mode (7 Part 1 + 3 Part 2 tools)
-npx @modelcontextprotocol/inspector python -m lido_csm_mcp --mode full
-```
-
----
+| Result | What to do |
+| --- | --- |
+| `MODULE_REQUIRED` | Confirm the operator's module and supply it explicitly. |
+| `MODULE_NETWORK_MISMATCH` | Check the RPC network and full module address together. |
+| `CHAIN_REQUIRED` or `CHAIN_MISMATCH` | Confirm the intended network and supply its chain ID. Never switch networks automatically. |
+| `OPERATOR_SCOPE_DENIED` | Stop and review the configured allowlists. Keep the original operator ID and module. |
+| `SENDER_MISMATCH` | Check the sender against [eligible callers](operator-faq.md#who-can-claim-rewards-and-who-receives-them) for a claim, or the required caller for a handover. |
+| `CLAIM_INTENT_REQUIRED`, `CLAIM_INTENT_CONFLICT`, or `AMOUNT_EXCEEDS_AVAILABLE` | Review the claim preview and confirm the requested amount. Never infer consent to withdraw excess bond. |
 
 ## Example prompts
 
 ### Read-only checks
 
-Use the public Node Operator ID for the selected module. The examples use `0` on Mainnet. For [Hoodi](operator-faq.md#how-do-i-check-hoodi), set the Hoodi RPC and supply the full module address or, in 0.4.2, the appropriate alias. The new explanations require 0.4.2 or later. Restart the server after changing its environment.
+These examples use public operator ID `0`. Substitute your own ID and module together.
 
-- “Why is 0x02 waiting? Show the chain ID and block. Separate protocol and module limits. Say what you cannot infer about my operator or the timing.”
-- “Check operator 0 in 0x02. Does my bond or key status explain the wait? Show the evidence and the next check.”
-- “For operator 0 in 0x01, compare current, required and claimable bond. Show locks, expiry and debt separately.”
-- “Who owns operator 0 in 0x01? Show the current manager and rewards addresses, permission mode and any pending changes. Which address should I check against my ICS application?”
-- “Estimate the additional bond for three more keys for operator 0 in 0x01.”
-- “Verify rewards for operator 0 in 0x01. Explain the net claimable amount, fee splits and any warnings.”
+- “On Mainnet, check operator 0 in 0x02. Is there anything I can fix while my keys wait for a deposit? Show the block and separate operator constraints from module and protocol conditions.”
+- “Check operator 0 in Mainnet 0x02. Show my current and required bond, any locks or debt, and the extra bond needed for three more keys.”
+- “For Mainnet 0x02 operator 0, compare the owner, eligible reward callers, and payout recipient. Flag any pending changes or incomplete checks.”
 
 ### Unsigned transaction preparation (full mode only)
 
-Replace `YOUR_OPERATOR_ID` with the same ID as the allowlist above and specify the intended module.
+Replace `YOUR_OPERATOR_ID` with the ID in your configured scope.
 
-- “On Mainnet 0x01, prepare an unsigned 0.1 ETH top-up for operator YOUR_OPERATOR_ID. Show the exact value, target and Safe JSON.”
-- “On Mainnet 0x01, prepare a full wstETH claim including all available excess bond for operator YOUR_OPERATOR_ID. Show the network, chain ID, target and Merkle block numbers, proof length and simulation result.”
-- “If operator YOUR_OPERATOR_ID in 0x01 has a pending manager address, prepare a confirmation and show the expected caller.”
-
-Introducing a new address requires the CLI. See the [operator FAQ](operator-faq.md) and [signing workflow](signing-workflow.md).
+- “On Mainnet, chain ID 1, prepare an unsigned 0.1 ETH bond top-up for operator YOUR_OPERATOR_ID in 0x02. Show the target, sender, and exact value.”
+- “On Mainnet, chain ID 1, preview the stETH claim for operator YOUR_OPERATOR_ID in 0x02. Show the fee splits and excess bond. Do not prepare a full withdrawal.”

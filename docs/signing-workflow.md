@@ -1,132 +1,115 @@
-# Non-Custodial Signing Workflow
+# Non-custodial signing workflow
 
-`lido-csm-mcp` **never holds private keys and never broadcasts transactions**. Part 2 (`--mode full`) verifies every target against the hard-pinned `LidoLocator` at a single block, simulates live via `eth_call`, and can generate two unsigned outputs for review:
+Use this guide to review a bond top-up, reward claim or address handover before signing in Safe or with a Ledger. The CLI and MCP server prepare unsigned transactions. Neither signs nor broadcasts them.
 
-1. **Safe Transaction Builder v1.0 JSON** (`safe_tx_builder_json`) for multisig operators (exact `checksum.ts` parity + `"data": null` decoded view).
-2. **Local CLI export only**. **Foundry `cast send --ledger`** (`cast_ledger_command`) for single-signer hardware wallet operators (cross-platform across Linux, macOS, and Windows PowerShell).
-
-Before signing any transaction, review the full verification checklist in [SECURITY.md](../SECURITY.md).
-
----
+> [!WARNING]
+> A successful simulation cannot verify control of an account or guarantee execution. Never give the CLI, an MCP client or an AI assistant a private key, recovery phrase or keystore.
 
 ## Transaction intent in 0.4.2
 
-Set `LIDO_CSM_SENDER` in the local environment to your public Ledger account or the Safe contract address. Check that `simulation.caller_source` is `CONFIGURED`, and that `simulation.caller`, `unsigned_tx.from` and `ledger_verification.expected_caller` match the actual sender. A Safe import does not enforce this. Check the active Safe yourself. With no sender configured, `ROLE_ONLY` is an illustrative simulation. A configured address does not establish ownership, gas coverage or Safe execution approval.
+Choose the network, module, operator ID and **sending account** before preparing a transaction. For a multisig, the sender is the Safe contract address, not an individual owner’s wallet. Set `LIDO_CSM_SENDER` to that public address in the process that prepares the transaction.
 
-Pass `expected_chain_id` to all MCP builders. It must match the verified network. If the module is neither supplied nor configured, the request stops before querying the operator. MCP requires an exact ETH value for top-ups. The CLI retains its automatic deficit option. A simulated top-up may use a balance override and does not prove that the signer has funds.
+| Operation | What to specify | What to verify |
+| --- | --- | --- |
+| Bond top-up | An ETH amount. The local CLI can also calculate the deficit plus a 0.0001 ETH rounding buffer. | The intended operator receives the bond. The transaction sends the exact amount in wei. |
+| Claim preview | Omit both the amount and the full-claim option. | `CLAIM_INTENT_REQUIRED` returns a breakdown without a transaction. The CLI exits with status 1. |
+| Capped claim | Enter a wstETH amount for `wsteth`, or a stETH amount for `steth` and `unsteth`. | The cap applies to the combined balance. An `unsteth` claim requests a withdrawal and does not immediately pay ETH. |
+| Full claim | Use `--claim-all` in the CLI, `claim_all=true` in MCP or `claim_all=True` in Python. Omit the amount. | The contract can use all available rewards and excess bond at execution. This may reduce the margin for future keys. |
+| Address handover | Select the role and action. Only the CLI can introduce a new address through `propose` or `change`. | Check the current and proposed addresses on-chain. MCP supports only `confirm` and `reset`. |
 
-For a claim, omit both amount and `claim_all` to preview rewards, claimable bond, splits and the net balance at a specific block. This returns `CLAIM_INTENT_REQUIRED`, no signing payload and a nonzero CLI exit. Specify an exact amount in wstETH for wstETH or stETH for stETH and unstETH. A capped claim draws from a combined balance. It cannot guarantee a rewards-only withdrawal. Confirm the intended amount separately.
+A cap cannot reserve the excess bond or guarantee a rewards-only withdrawal. If you need to preserve that margin, stop at the preview and review the breakdown.
 
-Use `claim_all=true` in MCP or Python, or CLI `--claim-all`, only to include all available excess bond. This can reduce the margin for future keys. Never combine this option with a specific amount. The amount may change before execution. A client flag cannot prove who consented.
+For MCP, enable full mode, provide `expected_chain_id` and specify the module explicitly or via `LIDO_CSM_ADDRESS`. MCP top-ups require an explicit ETH amount. See [client configuration](mcp-clients.md) for operator scopes.
 
-MCP returns `cast_ledger_command: null` even after success. Failed simulations also withhold the Ledger summary, unsigned transaction and Safe batch on every interface. Stop on any result without `executable: true`.
+<a name="step-1-prepare--simulate-an-unsigned-transaction"></a>
 
-## Step 1: Prepare & Simulate an Unsigned Transaction
+## Step 1. Prepare an unsigned transaction
 
-These examples use Mainnet 0x02. Replace `YOUR_OPERATOR_ID` throughout with your ID in that module. Verify the network, module and operator together before preparing a transaction. Equivalent MCP tools require full mode.
+The examples use Bash, Mainnet and `0x02`. Replace both placeholders with your public sending address and the operator ID in that module. Check which network your RPC serves before continuing.
 
 ```bash
-# 1. Bond top-up (auto-calculates exact deficit + 0.0001 ETH stETH rounding buffer)
-lido-csm-mcp --mode full --module 0x02 --allowed-operators YOUR_OPERATOR_ID --cli prep-topup YOUR_OPERATOR_ID > topup.json
-
-# Or specify an explicit ETH amount:
-lido-csm-mcp --mode full --module 0x02 --allowed-operators YOUR_OPERATOR_ID --cli prep-topup YOUR_OPERATOR_ID 0.5 > topup.json
-
-# 2. Claim all available rewards/excess bond (rebase-safe UINT256_MAX)
-lido-csm-mcp --mode full --module 0x02 --allowed-operators YOUR_OPERATOR_ID --cli prep-claim YOUR_OPERATOR_ID --claim-all --asset steth > claim.json
-
-# Or claim a specific amount in wstETH or unstETH:
-lido-csm-mcp --mode full --module 0x02 --allowed-operators YOUR_OPERATOR_ID --cli prep-claim YOUR_OPERATOR_ID 0.25 --asset wsteth > claim.json
-
-# 3. Address handover (confirm / reset allowed via MCP or CLI; propose / change CLI-only)
-lido-csm-mcp --mode full --module 0x02 --allowed-operators YOUR_OPERATOR_ID --cli prep-handover YOUR_OPERATOR_ID --role manager --action confirm > handover.json
-lido-csm-mcp --mode full --module 0x02 --allowed-operators YOUR_OPERATOR_ID --cli prep-handover YOUR_OPERATOR_ID --role manager --action propose --proposed-address 0x... > propose.json
+export LIDO_CSM_SENDER='YOUR_PUBLIC_SENDER_ADDRESS'
+OPERATOR_ID='YOUR_OPERATOR_ID'
+export LIDO_CSM_OPERATOR_SCOPES="1:0x02:$OPERATOR_ID"
 ```
 
-### Verify Simulation & Pinned Target Output First
+Choose one operation. The examples write separate files so a later request cannot overwrite a different type of transaction.
 
-Inspect the JSON output before proceeding. The CLI exits non-zero if `executable` is false. When there is no pending handover to confirm, the unsigned transaction, Ledger summary, Safe batch and cast command are all null.
+```bash
+# Add 0.5 ETH to the selected operator’s bond.
+lido-csm-mcp --mode full --module 0x02 --cli prep-topup "$OPERATOR_ID" 0.5 > topup.json
 
-- Confirm `"executable": true` and `"simulation": { "ok": true, ... }`.
-- Confirm `"target_verification"` shows the official `lido_locator`, `staking_module_id`, and `block_number`.
-- Match the intended chain ID (Mainnet `1`, Hoodi `560048`, or your custom chain ID) to `ledger_verification.chain_id`, `unsigned_tx.chain_id`, Safe `chainId` and, for CLI exports, cast `--chain`.
-- Match `ledger_verification.block_number` to `target_verification.block_number`. For top-ups and handovers, `simulation.block_identifier` may say `latest` after a retry. Prepare again if you need a same-block comparison.
-- Review `"warnings"` (e.g., expired bond lock `unlockExpiredLock` notice, Withdrawal Queue min/max bounds, or irreversible 1-step handover warnings).
-- Check the sending account (the Safe address for multisig). Claims require a caller in `unsigned_tx.eligible_callers`. Handovers require `unsigned_tx.required_caller`.
+# Preview the combined balance. Exit status 1 is expected for a preview.
+lido-csm-mcp --mode full --module 0x02 --cli prep-claim "$OPERATOR_ID" > preview.json
+
+# Request up to 0.25 wstETH.
+lido-csm-mcp --mode full --module 0x02 --cli prep-claim "$OPERATOR_ID" 0.25 --asset wsteth > claim.json
+
+# Confirm an existing proposal to change the manager address.
+lido-csm-mcp --mode full --module 0x02 --cli prep-handover "$OPERATOR_ID" --role manager --action confirm > handover.json
+```
+
+<a name="verify-simulation--pinned-target-output-first"></a>
+
+### Review the simulation and target
+
+Read the JSON from the request you intend to use. Stop if a required field is missing, any warning is unresolved or the values differ from your intent.
+
+1. Require `executable: true` and `simulation.ok: true`. An unsuccessful simulation withholds the unsigned transaction, Ledger summary, Safe batch and cast command. A confirmation with no pending proposal also has no payload.
+2. Require `simulation.caller_source` to be `CONFIGURED`. Compare `simulation.caller`, `unsigned_tx.from` and `ledger_verification.expected_caller` with the sending account. A `ROLE_ONLY` simulation uses a sample role and may override its ETH balance for a top-up. It cannot establish funding.
+3. Match the network and operator to `ledger_verification.chain_id` and `node_operator_id`. Confirm `unsigned_tx.chain_id` and Safe `chainId` agree. Mainnet is `1` and Hoodi is `560048`.
+4. Compare `target_verification.lido_locator`, the module and the target with [Lido’s deployed contracts](https://docs.lido.fi/deployed-contracts/). Match the selector and arguments against the [function reference](../SECURITY.md#function-selectors). Check the transaction value in wei.
+5. For a claim, confirm the sender appears in `unsigned_tx.eligible_callers` and check `recipient` independently. A custom rewards claimer can initiate a payout to the Rewards address. For a handover, check `unsigned_tx.required_caller`.
 
 ### Check the claim snapshot and proof
 
-`prep-claim` uses one RPC and one explicit block for target verification, the Fee Distributor's CID and root, proof and claimable amount calculations, and the transaction simulation. RPC failover restarts preparation. The builder rechecks the block hash before returning.
+A prepared claim must identify one numeric block in all four fields.
 
-1. **Match the snapshot.** Require the same numeric block in `target_verification.block_number`, `merkle_proof_meta.block_number`, `ledger_verification.block_number` and `simulation.block_identifier`. Compare `block_hash` and `fee_distributor_address` in the target and proof metadata. Stop on any mismatch or a claim simulation at `latest`.
-2. **Trace the proof.** In `merkle_proof_meta`, `tree_cid` identifies the IPFS report and `tree_root` is the on-chain commitment. For `proof_length > 0`, require both `root_verified_onchain` (the downloaded tree matches that root) and `locally_verified` (the double-Keccak leaf for the operator ID and `cumulative_fee_shares` verifies against that root) to be true.
-3. **Check empty proofs.** A bond-only withdrawal can omit the proof when no new rewards are due (`proof_omitted_for_gas`). If `single_leaf_unsupported_onchain` is true, the distributor cannot release those rewards with an empty proof. Review the warnings before proceeding.
+- `target_verification.block_number`
+- `merkle_proof_meta.block_number`
+- `simulation.block_identifier`
+- `ledger_verification.block_number`
 
-The simulation uses the configured eligible sender or defaults to the reward address for role-only checks. A different sending account requires a new simulation. Even a freshly prepared claim can revert later. If the report or operator state changes, prepare and review a new claim.
+Compare `block_hash` and `fee_distributor_address` in the target and proof metadata. Stop if either differs or the simulation used `latest`. A separate `rewards` query can observe a later block.
 
-**Read-only diagnostics.** The standalone `rewards` command (`get_unclaimed_rewards_proof`) may retry follow-up calculations at `latest` when historical state is unavailable. Use the prepared claim's own evidence for signing.
+For a nonempty proof, require `root_verified_onchain` and `locally_verified` to be true. The first checks the tree against the on-chain root. The second checks the leaf for this operator and cumulative fee amount.
 
----
+An empty proof can be intentional for a bond-only claim when `proof_omitted_for_gas` is true. If `single_leaf_unsupported_onchain` is true, the distributor cannot release the rewards with that empty proof. Review the warnings before proceeding.
 
-## Step 2A: Execute via Safe Multisig (Transaction Builder v1.0)
+If the sender, report or operator state changes, prepare a new transaction and repeat these checks.
 
-When a transaction is prepared, its `safe_tx_builder_json` contains the following fields.
+<a name="step-2a-execute-via-safe-multisig-transaction-builder-v10"></a>
 
-- Human-readable `contractMethod` and `contractInputsValues` with `"data": null` (so Safe UI renders decoded function names and parameters rather than raw hex), verified internally to re-encode byte-for-byte identically to `unsigned_tx.data`.
-- A deterministic Keccak-256 `meta.checksum` matching Safe's official `checksum.ts` (`serializeJSONObject`) for comparison during import. Stop if Safe reports a checksum mismatch.
+## Step 2A. Review the transaction in Safe
 
-### Export the Safe Batch JSON
+### Export the Safe batch JSON
 
-```bash
-python -c "import json, sys; d = json.load(open(sys.argv[1])); print(json.dumps(d['safe_tx_builder_json'], indent=2))" claim.json > safe-batch.json
-```
-
-### Import & Sign in Safe Wallet
-
-1. Open [app.safe.global](https://app.safe.global/) and select your operator Safe on the intended network. Confirm that the network and Transaction Builder are supported before proceeding. The examples below use Mainnet (`1`).
-2. Navigate to **Apps -> Transaction Builder**.
-3. Drag and drop `safe-batch.json` into the import area.
-4. Confirm Safe displays **no checksum warning**.
-5. Inspect the decoded transaction details:
-   - **Target contract (`to`)**: Matches `ledger_verification.to_grouped` (`CSAccounting` or `CSModule`).
-   - **Method name & arguments**: Matches your intended `nodeOperatorId`, `stETHAmount` / `wstETHAmount` (`UINT256_MAX` for rebase-safe full claims), `cumulativeFeeShares`, or `proposedAddress`.
-   - **ETH value**: Exact top-up wei for `depositETH`; `0` for claims and handovers.
-6. Click **Create Batch -> Send Batch**, simulate in Safe, and collect hardware-wallet signatures from your Safe signers.
-
----
-
-## Step 2B: Execute via Ledger Hardware Wallet (`cast send --ledger`)
-
-Successful CLI preparations include a `cast_ledger_command` string (Foundry `cast` natively reads `ETH_RPC_URL` on Linux, macOS, and Windows PowerShell):
+After reviewing `claim.json`, extract only its `safe_tx_builder_json` object. Substitute the relevant file for a top-up or handover. The following example requires [jq](https://jqlang.org/).
 
 ```bash
-# Bond top-up example (human-readable signature + wei value)
-cast send --ledger --chain 1 --value 100000000000000000wei 0x<CSAccountingAddress> "depositETH(uint256)" YOUR_OPERATOR_ID
-
-# Reward claim example (validated hex calldata with Merkle proof)
-cast send --ledger --chain 1 --from 0x<RewardAddress> 0x<CSAccountingAddress> 0x8409d4fe...
-
-# Address handover example (human-readable signature + --from required caller)
-cast send --ledger --chain 1 --from 0x<PendingAddress> 0x<CSModuleAddress> "confirmNodeOperatorManagerAddressChange(uint256)" YOUR_OPERATOR_ID
+jq -e 'select(.executable == true and .simulation.ok == true and .simulation.caller_source == "CONFIGURED") | .safe_tx_builder_json | select(type == "object")' claim.json > safe-batch.json
 ```
+
+Stop if extraction fails or the file is empty. In the decoded batch, `data: null` means the method and arguments are in `contractMethod` and `contractInputsValues`. The builder checks that these encode to the same calldata as `unsigned_tx.data`.
+
+<a name="import--sign-in-safe-wallet"></a>
+
+### Import and review the batch
+
+1. Open [Safe Wallet](https://app.safe.global/). Confirm the active network and Safe address match the simulation. The import cannot enforce the sender for you.
+2. Open Transaction Builder and import `safe-batch.json`. Stop on a checksum warning.
+3. Inspect the target, method, operator ID, amount, recipient or new address, and ETH value. An explicit full claim uses `2^256 - 1` for the amount.
+4. Simulate the batch in Safe if available. Follow your Safe’s approval process only after each signer has independently verified the transaction.
+
+<a name="step-2b-execute-via-ledger-hardware-wallet-cast-send---ledger"></a>
+
+## Step 2B. Review a Ledger command
+
+The local CLI and Python builder can return `cast_ledger_command`. MCP always returns `null` for that field. [Foundry’s `cast send`](https://getfoundry.sh/cast/reference/send/) can broadcast a transaction after approval. Do not execute a command just to inspect it.
 
 ### Ledger checklist
 
-1. **Set a trusted RPC URL** in your shell (ideally your own execution client):
-   ```bash
-   # Bash / zsh
-   export ETH_RPC_URL="https://your-trusted-mainnet-rpc"
-
-   # Windows PowerShell
-   $env:ETH_RPC_URL = "https://your-trusted-mainnet-rpc"
-   ```
-2. **Unlock your Ledger** and open the **Ethereum** app.
-3. **Compare the command and `ledger_verification` with your intent.**
-   - Check `--chain`, the selected Ledger account and `--from` if present. Verify every group in `to_grouped` against the independently confirmed contract address.
-   - Check `function`, `node_operator_id` and the beneficiary, reward recipient or new address. Match `selector` to the first four bytes of `unsigned_tx.data`. For a hex claim, compare the full calldata and verify the decoded asset and amount.
-   - Only `depositETH` should include `--value <N>wei`. Match it to `value_wei` and your intended top-up. Claims and handovers send zero ETH.
-4. **Optionally specify your HD derivation path** if your operator key is not at index `0`:
-   ```bash
-   # Append --mnemonic-index <N> or --hd-path "m/44'/60'/0'/0/<N>"
-   ```
-5. **Run `cast send --ledger` only when you intend to send.** Check the device screen before approving. The tool generates the summary. Clear signing depends on the device, firmware, Ethereum app and decoding support. Reject the request if details conflict or you cannot independently verify them. Once you approve, cast can broadcast the transaction.
+1. Use a trusted `ETH_RPC_URL`. Match `--chain` and `--from` with the intended network and selected Ledger account.
+2. Compare every group of `ledger_verification.to_grouped` with the independently verified target address. Check the first four bytes of `unsigned_tx.data` against `ledger_verification.selector`.
+3. Verify the decoded method, operator ID and arguments. For a hex claim, compare the full calldata. Only a top-up should carry `--value`, and its amount must match `value_wei`.
+4. Verify the details displayed on the device. The host summary cannot guarantee device decoding. Reject any request you cannot verify independently.
