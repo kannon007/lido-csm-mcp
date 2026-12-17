@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, TypeVar, cast
 
 from eth_abi import decode as abi_decode
@@ -33,19 +34,30 @@ from lido_csm_mcp.abi import (
     UINT256_MAX,
     WITHDRAWAL_QUEUE_ABI,
     ZERO_ADDRESS,
+    ModuleNetworkError,
     encode_contract_call,
+    is_zero_address,
+    normalize_module,
     parse_node_operator_tuple,
     resolve_csm_address,
     wei_to_eth,
-    wei_to_eth_str,
 )
 from lido_csm_mcp.merkle import extract_oz_merkle_proof, fetch_merkle_tree_json, validate_cid
+from lido_csm_mcp.operator_diagnostics import (
+    assess_bond,
+    claim_permissions,
+    classify_operator_health,
+    describe_account_roles,
+)
+from lido_csm_mcp.queue_diagnosis import at_share_limit, classify_deposit_queue_diagnosis
 from lido_csm_mcp.security import (
     PINNED_LIDO_LOCATORS,
     redact_url,
     resolve_pinned_lido_locator,
     sanitize_external_text,
 )
+
+__all__ = ["CSMClient", "classify_operator_health", "classify_deposit_queue_diagnosis"]
 
 logger = logging.getLogger("lido_csm_mcp")
 
@@ -56,6 +68,21 @@ _MAX_QUEUE_LOWEST_PRIORITY = 32
 _MAX_STAKING_MODULES = 64
 _ETH_PER_VALIDATOR_WEI = 32 * 10**18
 _ETH_PER_VALIDATOR_GWEI = 32 * 10**9
+
+
+@dataclass(frozen=True)
+class _ClaimSnapshot:
+    w3: Web3
+    target: dict[str, Any]
+    contracts: dict[str, Any]
+
+    @property
+    def block_number(self) -> int:
+        return int(self.target["block_number"])
+
+    def read(self, fn: Callable[[Web3, dict[str, Any]], _T]) -> _T:
+        return fn(self.w3, self.contracts)
+
 
 _NON_REVERT_RPC_PHRASES: tuple[str, ...] = (
     "rate limit",
@@ -94,19 +121,6 @@ class _NonRetryableValidationError(ValueError):
     """Domain/input validation error that must never trigger RPC failover."""
 
 
-def _as_optional_int(value: Any) -> int | None:
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str):
-        stripped = value.strip()
-        if stripped and stripped.isascii():
-            if stripped.isdigit() or (stripped[0] == "-" and stripped[1:].isdigit()):
-                return int(stripped)
-    return None
-
-
 def _validate_non_negative_int(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise _NonRetryableValidationError(f"{name} must be an integer, got {type(value).__name__}")
@@ -125,118 +139,15 @@ def _validate_bounded_int(value: Any, name: str, minimum: int, maximum: int) -> 
     return value
 
 
-def _is_zero_address(value: Any) -> bool:
-    if not isinstance(value, str) or not value.strip():
-        return True
-    return value.strip().lower() == ZERO_ADDRESS.lower()
-
-
-def classify_operator_health(operator_data: dict[str, Any]) -> dict[str, Any]:
-    """Classify a CSM node operator's health into ACTION_REQUIRED, WARNING, or HEALTHY."""
-    alerts: list[str] = []
-    has_action_required = False
-    has_warning = False
-
-    unbonded_to_eject = _as_optional_int(operator_data.get("unbonded_keys_to_eject")) or 0
-    raw_total_added = _as_optional_int(operator_data.get("total_added_keys"))
-    raw_total_deposited = _as_optional_int(operator_data.get("total_deposited_keys"))
-    if raw_total_added is not None and raw_total_deposited is not None:
-        non_deposited = max(0, raw_total_added - raw_total_deposited)
-        active_to_eject = max(0, unbonded_to_eject - non_deposited)
-    else:
-        active_to_eject = unbonded_to_eject
-
-    if active_to_eject > 0:
-        has_action_required = True
-        alerts.append(
-            f"{active_to_eject} unbonded key(s) queued for ejection — top up bond immediately."
-        )
-
-    unbonded_keys = _as_optional_int(operator_data.get("unbonded_keys_count")) or 0
-    if unbonded_keys > 0:
-        has_action_required = True
-        alerts.append(f"{unbonded_keys} unbonded key(s) detected — deposit additional bond.")
-
-    stuck_validators = _as_optional_int(operator_data.get("stuck_validators_count")) or 0
-    if stuck_validators > 0:
-        has_action_required = True
-        alerts.append(
-            f"{stuck_validators} stuck validator(s) detected — exit stuck validators promptly."
-        )
-
-    deficit_wei = _as_optional_int(operator_data.get("bond_excess_or_deficit_wei"))
-    if deficit_wei is not None:
-        if deficit_wei < 0:
-            has_action_required = True
-            alerts.append(f"Bond deficit of {wei_to_eth_str(abs(deficit_wei))} ETH — top up bond.")
-    else:
-        deficit_eth = operator_data.get("bond_excess_or_deficit_eth")
-        if (
-            isinstance(deficit_eth, (int, float))
-            and not isinstance(deficit_eth, bool)
-            and deficit_eth < 0
-        ):
-            has_action_required = True
-            alerts.append(f"Bond deficit of {abs(deficit_eth):.6f} ETH — top up bond.")
-
-    bond_debt_wei = _as_optional_int(operator_data.get("bond_debt_wei")) or 0
-    if bond_debt_wei > 0:
-        has_action_required = True
-        alerts.append(f"Active bond debt of {wei_to_eth_str(bond_debt_wei)} ETH.")
-
-    locked_bond_wei = _as_optional_int(operator_data.get("locked_bond_wei")) or 0
-    if locked_bond_wei > 0:
-        locked_until = operator_data.get("locked_bond_until", 0)
-        locked_expired = bool(operator_data.get("locked_bond_expired", False))
-        locked_eth_str = wei_to_eth_str(locked_bond_wei)
-        if locked_expired:
-            has_warning = True
-            alerts.append(
-                f"Expired locked bond ({locked_eth_str} ETH, expired at timestamp "
-                f"{locked_until}) can be removed to free bond."
-            )
-        else:
-            has_action_required = True
-            alerts.append(
-                f"Locked bond penalty active ({locked_eth_str} ETH locked until "
-                f"timestamp {locked_until})."
-            )
-
-    proposed_manager = operator_data.get("proposed_manager_address", ZERO_ADDRESS)
-    if not _is_zero_address(proposed_manager):
-        has_warning = True
-        alerts.append(f"Pending manager address change to {proposed_manager}.")
-
-    proposed_reward = operator_data.get("proposed_reward_address", ZERO_ADDRESS)
-    if not _is_zero_address(proposed_reward):
-        has_warning = True
-        alerts.append(f"Pending reward address change to {proposed_reward}.")
-
-    total_added = _as_optional_int(operator_data.get("total_added_keys")) or 0
-    total_vetted = _as_optional_int(operator_data.get("total_vetted_keys")) or 0
-    if total_added > total_vetted:
-        has_warning = True
-        alerts.append(
-            f"{total_added - total_vetted} added key(s) not yet vetted "
-            f"({total_vetted}/{total_added} vetted)."
-        )
-
-    target_limit_mode = _as_optional_int(operator_data.get("target_limit_mode")) or 0
-    if target_limit_mode > 0:
-        has_warning = True
-        target_limit = _as_optional_int(operator_data.get("target_limit")) or 0
-        alerts.append(
-            f"Target validator limit active (mode={target_limit_mode}, limit={target_limit})."
-        )
-
-    if has_action_required:
-        status = "ACTION_REQUIRED"
-    elif has_warning:
-        status = "WARNING"
-    else:
-        status = "HEALTHY"
-
-    return {"status": status, "alerts": alerts}
+def _decode_optional_bond_info(
+    expiry: tuple[bool, bytes], info: tuple[bool, bytes]
+) -> tuple[bool | None, int | None, int]:
+    """Preserve unknown expiry and debt when optional accounting reads are unavailable."""
+    expired = bool(abi_decode(["bool"], expiry[1])[0]) if all(expiry) else None
+    if not all(info):
+        return expired, None, 0
+    bond = abi_decode(["uint256"] * 5, info[1])
+    return expired, int(bond[3]), int(bond[4])
 
 
 def _is_block_state_unavailable(exc: Exception) -> bool:
@@ -291,9 +202,7 @@ def _is_contract_revert(exc: Exception) -> bool:
         msg = str(exc).lower()
         if any(phrase in msg for phrase in _NON_REVERT_RPC_PHRASES):
             return False
-        if "execution reverted" in msg or "revert" in msg or "invalid opcode" in msg:
-            return True
-        return False
+        return "revert" in msg or "invalid opcode" in msg
 
     if isinstance(exc, Web3RPCError) or (
         isinstance(exc, ValueError) and exc.args and isinstance(exc.args[0], dict)
@@ -313,9 +222,7 @@ def _is_contract_revert(exc: Exception) -> bool:
                 or (isinstance(data, str) and data.startswith(("0x", "0X")) and len(data) >= 10)
             ):
                 return True
-        if "execution reverted" in msg or "vm execution error" in msg:
-            return True
-        return False
+        return "execution reverted" in msg or "vm execution error" in msg
 
     return False
 
@@ -429,13 +336,13 @@ class CSMClient:
         if not resolved_rpcs:
             raise _NonRetryableValidationError("At least one Ethereum RPC URL must be configured.")
 
-        if csm_address is not None and csm_address.strip():
-            self.csm_address = resolve_csm_address(csm_address)
-        elif module is not None and module.strip():
-            self.csm_address = resolve_csm_address(module)
-        else:
-            env_csm = os.environ.get("LIDO_CSM_ADDRESS", "").strip()
-            self.csm_address = resolve_csm_address(env_csm if env_csm else "0x01")
+        self._module_ref = normalize_module(
+            (csm_address or "").strip()
+            or (module or "").strip()
+            or os.environ.get("LIDO_CSM_ADDRESS", "").strip()
+            or "0x01"
+        )
+        self._csm_address: str | None = None
 
         self._rpc_urls: list[str] = resolved_rpcs
         self._timeout: int = timeout
@@ -447,7 +354,19 @@ class CSMClient:
         self._contracts: dict[str, Any] = {}
         self._addresses: dict[str, str] = {}
 
+    @property
+    def csm_address(self) -> str:
+        """Aliases bind to the same network as the connection, including on failover."""
+        if self._csm_address is None:
+            if self._module_ref not in CSM_MODULES:
+                return self._module_ref
+            self._connect()
+        assert self._csm_address is not None
+        return self._csm_address
+
     def _module_id(self) -> str:
+        if self._module_ref in CSM_MODULES:
+            return self._module_ref
         for alias, addr in CSM_MODULES.items():
             if Web3.to_checksum_address(addr) == self.csm_address:
                 return alias
@@ -500,7 +419,7 @@ class CSMClient:
             ),
         }
         params_addr = addr_map.get("parameters_registry")
-        if params_addr and not _is_zero_address(params_addr):
+        if params_addr and not is_zero_address(params_addr):
             contracts["parameters_registry"] = w3.eth.contract(
                 address=Web3.to_checksum_address(params_addr),
                 abi=PARAMETERS_REGISTRY_ABI,
@@ -533,6 +452,9 @@ class CSMClient:
                             f"RPC {redact_url(url)} returned chain_id={detected_chain_id}, "
                             f"expected {self._expected_chain_id}; refusing cross-chain failover."
                         )
+                    self._csm_address = resolve_csm_address(
+                        self._module_ref, chain_id=detected_chain_id
+                    )
                     if self._expected_chain_id is None:
                         self._expected_chain_id = detected_chain_id
                     if self._active_rpc != url:
@@ -543,6 +465,8 @@ class CSMClient:
                     self._w3 = w3
                     self._active_rpc = url
                     return w3, url, detected_chain_id
+                except ModuleNetworkError:
+                    raise
                 except Exception as exc:
                     last_err = exc
                     logger.warning(
@@ -714,71 +638,115 @@ class CSMClient:
         is not a registered StakingRouter module or the chain has no pinned locator.
         """
 
-        def _verify(w3: Web3, _active_rpc: str, chain_id: int) -> dict[str, Any]:
-            locator_addr = resolve_pinned_lido_locator(chain_id)
+        return self._call_w3_with_failover(
+            lambda w3, _rpc, chain_id: self._verify_targets_at(
+                w3, chain_id, int(w3.eth.block_number), require_accounting=require_accounting
+            )
+        )
+
+    def _verify_targets_at(
+        self, w3: Web3, chain_id: int, block_number: int, *, require_accounting: bool
+    ) -> dict[str, Any]:
+        locator_addr = resolve_pinned_lido_locator(chain_id)
+
+        locator = w3.eth.contract(
+            address=Web3.to_checksum_address(locator_addr),
+            abi=LIDO_LOCATOR_ABI,
+        )
+        sr_addr = Web3.to_checksum_address(
+            locator.functions.stakingRouter().call(block_identifier=block_number)
+        )
+        raw_modules = self._fetch_staking_modules(w3, sr_addr, block_number)
+
+        target_lower = self.csm_address.lower()
+        matched_id: int | None = None
+        matched_name: str | None = None
+        for raw in raw_modules:
+            mod_addr = Web3.to_checksum_address(raw[1])
+            if mod_addr.lower() == target_lower:
+                matched_id = int(raw[0])
+                matched_name = sanitize_external_text(raw[6], max_len=80, strict_label=True)
+                break
+
+        if matched_id is None:
+            raise _NonRetryableValidationError(
+                f"Target contract {self.csm_address} is NOT a registered StakingRouter module "
+                f"under pinned LidoLocator {locator_addr} (chain_id={chain_id}, "
+                f"staking_router={sr_addr}, block={block_number}). "
+                "Refusing to prepare transaction."
+            )
+
+        csm = w3.eth.contract(address=Web3.to_checksum_address(self.csm_address), abi=CSM_ABI)
+        accounting_addr = Web3.to_checksum_address(
+            csm.functions.ACCOUNTING().call(block_identifier=block_number)
+        )
+        if require_accounting and is_zero_address(accounting_addr):
+            raise _NonRetryableValidationError(
+                f"Pinned CSModule {self.csm_address} returned zero ACCOUNTING() address "
+                f"at block {block_number}."
+            )
+        steth_addr = Web3.to_checksum_address(
+            csm.functions.STETH().call(block_identifier=block_number)
+        )
+
+        return {
+            "chain_id": chain_id,
+            "block_number": block_number,
+            "lido_locator": locator_addr,
+            "staking_router": sr_addr,
+            "staking_module_id": matched_id,
+            "staking_module_name": matched_name,
+            "csm_address": self.csm_address,
+            "accounting_address": accounting_addr,
+            "steth_address": steth_addr,
+        }
+
+    def _with_claim_snapshot(self, prepare: Callable[[_ClaimSnapshot], _T]) -> _T:
+        """Read one claim end to end on one RPC. Failover restarts from target verification."""
+
+        def _prepare(w3: Web3, _rpc: str, chain_id: int) -> _T:
             block_number = int(w3.eth.block_number)
-
-            locator = w3.eth.contract(
-                address=Web3.to_checksum_address(locator_addr),
-                abi=LIDO_LOCATOR_ABI,
-            )
-            sr_addr = Web3.to_checksum_address(
-                locator.functions.stakingRouter().call(block_identifier=block_number)
-            )
-            raw_modules = self._fetch_staking_modules(w3, sr_addr, block_number)
-
-            target_lower = self.csm_address.lower()
-            matched_id: int | None = None
-            matched_name: str | None = None
-            for raw in raw_modules:
-                mod_addr = Web3.to_checksum_address(raw[1])
-                if mod_addr.lower() == target_lower:
-                    matched_id = int(raw[0])
-                    matched_name = sanitize_external_text(raw[6], max_len=80, strict_label=True)
-                    break
-
-            if matched_id is None:
-                raise _NonRetryableValidationError(
-                    f"Target contract {self.csm_address} is NOT a registered StakingRouter module "
-                    f"under pinned LidoLocator {locator_addr} (chain_id={chain_id}, "
-                    f"staking_router={sr_addr}, block={block_number}). "
-                    "Refusing to prepare transaction."
-                )
-
+            block_hash = Web3.to_hex(w3.eth.get_block(block_number)["hash"])
+            target = self._verify_targets_at(w3, chain_id, block_number, require_accounting=True)
             csm = w3.eth.contract(address=Web3.to_checksum_address(self.csm_address), abi=CSM_ABI)
-            accounting_addr = Web3.to_checksum_address(
-                csm.functions.ACCOUNTING().call(block_identifier=block_number)
+            fee_distributor = Web3.to_checksum_address(
+                csm.functions.FEE_DISTRIBUTOR().call(block_identifier=block_number)
             )
-            if require_accounting and _is_zero_address(accounting_addr):
+            if is_zero_address(fee_distributor):
                 raise _NonRetryableValidationError(
-                    f"Pinned CSModule {self.csm_address} returned zero ACCOUNTING() address "
+                    f"Pinned CSModule {self.csm_address} returned zero FEE_DISTRIBUTOR() "
                     f"at block {block_number}."
                 )
-            steth_addr = Web3.to_checksum_address(
-                csm.functions.STETH().call(block_identifier=block_number)
+            target.update(block_hash=block_hash, fee_distributor_address=fee_distributor)
+            contracts = self._bind_contracts(
+                w3,
+                {
+                    "csm": target["csm_address"],
+                    "accounting": target["accounting_address"],
+                    "steth": target["steth_address"],
+                    "fee_distributor": fee_distributor,
+                },
             )
+            result = prepare(_ClaimSnapshot(w3, target, contracts))
+            if Web3.to_hex(w3.eth.get_block(block_number)["hash"]) != block_hash:
+                raise RuntimeError(
+                    "Claim snapshot block changed during preparation; retry request."
+                )
+            return result
 
-            return {
-                "chain_id": chain_id,
-                "block_number": block_number,
-                "lido_locator": locator_addr,
-                "staking_router": sr_addr,
-                "staking_module_id": matched_id,
-                "staking_module_name": matched_name,
-                "csm_address": self.csm_address,
-                "accounting_address": accounting_addr,
-                "steth_address": steth_addr,
-            }
-
-        return self._call_w3_with_failover(_verify)
+        return self._call_w3_with_failover(_prepare)
 
     def get_custom_rewards_claimer(
         self,
         node_operator_id: int,
         *,
         block_identifier: int | None = None,
+        _snapshot: _ClaimSnapshot | None = None,
     ) -> str | None:
         """Return the custom rewards claimer address for *node_operator_id*, or None if unset."""
+        read = self._call_with_failover if _snapshot is None else _snapshot.read
+        if _snapshot is not None:
+            block_identifier = _snapshot.block_number
         op_id = _validate_non_negative_int(node_operator_id, "node_operator_id")
 
         def _fetch(_w3: Web3, contracts: dict[str, Any]) -> str | None:
@@ -789,23 +757,29 @@ class CSMClient:
                     claimer = Web3.to_checksum_address(
                         acc.functions.getCustomRewardsClaimer(op_id).call(block_identifier=blk)
                     )
-                    return None if _is_zero_address(claimer) else claimer
+                    return None if is_zero_address(claimer) else claimer
                 except Exception as exc:
                     if _is_contract_revert(exc):
                         return None
                     raise
 
+            if _snapshot is not None:
+                return _call(_snapshot.block_number)
             return _call_pinned_or_latest(_call, block_identifier)
 
-        return self._call_with_failover(_fetch)
+        return read(_fetch)
 
     def round_trip_steth_shares_wei(
         self,
         steth_wei: int,
         *,
         block_identifier: int | None = None,
+        _snapshot: _ClaimSnapshot | None = None,
     ) -> int:
         """Compute ``stETH.getPooledEthByShares(stETH.getSharesByPooledEth(steth_wei))``."""
+        read = self._call_with_failover if _snapshot is None else _snapshot.read
+        if _snapshot is not None:
+            block_identifier = _snapshot.block_number
         wei_val = _validate_non_negative_int(steth_wei, "steth_wei")
         if wei_val == 0:
             return 0
@@ -819,9 +793,11 @@ class CSMClient:
                 )
                 return self._shares_to_wei(steth, shares, block_identifier=blk)
 
+            if _snapshot is not None:
+                return _call(_snapshot.block_number)
             return _call_pinned_or_latest(_call, block_identifier)
 
-        return self._call_with_failover(_fetch)
+        return read(_fetch)
 
     def eth_call(
         self,
@@ -890,7 +866,7 @@ class CSMClient:
                 (csm_addr, encode_contract_call(csm, "QUEUE_LOWEST_PRIORITY", [])),
                 (csm_addr, encode_contract_call(csm, "getTopUpQueue", [])),
             ]
-            if params_reg is not None and params_addr and not _is_zero_address(params_addr):
+            if params_reg is not None and params_addr and not is_zero_address(params_addr):
                 batch1.append(
                     (params_addr, encode_contract_call(params_reg, "QUEUE_LOWEST_PRIORITY", []))
                 )
@@ -1057,8 +1033,12 @@ class CSMClient:
         node_operator_id: int,
         *,
         block_identifier: int | None = None,
+        _snapshot: _ClaimSnapshot | None = None,
     ) -> dict[str, Any]:
         """Fetch atomic on-chain health, bond, keys, and lock state for a node operator."""
+        read = self._call_with_failover if _snapshot is None else _snapshot.read
+        if _snapshot is not None:
+            block_identifier = _snapshot.block_number
         op_id = _validate_non_negative_int(node_operator_id, "node_operator_id")
 
         def _fetch(w3: Web3, contracts: dict[str, Any]) -> dict[str, Any]:
@@ -1078,9 +1058,9 @@ class CSMClient:
                     f"Node operator {op_id} out of range (total operators: {total_ops})"
                 )
 
-            csm_addr = self._addresses["csm"]
-            acc_addr = self._addresses["accounting"]
-            fd_addr = self._addresses["fee_distributor"]
+            csm_addr = csm.address
+            acc_addr = acc.address
+            fd_addr = fd.address
             calls = [
                 (csm_addr, encode_contract_call(csm, "getNodeOperator", [op_id])),
                 (acc_addr, encode_contract_call(acc, "getBondSummary", [op_id])),
@@ -1098,6 +1078,7 @@ class CSMClient:
                     encode_contract_call(acc, "getNodeOperatorBondInfo", [op_id]),
                 ),
                 (fd_addr, encode_contract_call(fd, "distributedShares", [op_id])),
+                (acc_addr, encode_contract_call(acc, "getCustomRewardsClaimer", [op_id])),
             ]
             mc_results = _multicall_chunked(
                 w3, calls, chunk_size=len(calls), block_identifier=block_number
@@ -1134,19 +1115,9 @@ class CSMClient:
                 int(v) for v in abi_decode(["uint128", "uint128"], mc_results[6][1])
             )
 
-            # Only optional CSM v3 subcalls [7, 8] fall back gracefully for legacy v2 modules.
-            ok7, ret7 = mc_results[7]
-            locked_expired = bool(abi_decode(["bool"], ret7)[0]) if ok7 and ret7 else False
-
-            ok8, ret8 = mc_results[8]
-            if ok8 and ret8:
-                bond_info = abi_decode(["uint256"] * 5, ret8)
-                bond_debt_wei = int(bond_info[3])
-                pending_shares_to_split = int(bond_info[4])
-            else:
-                bond_debt_wei = 0
-                pending_shares_to_split = 0
-
+            locked_expired, bond_debt_wei, pending_shares_to_split = _decode_optional_bond_info(
+                mc_results[7], mc_results[8]
+            )
             distributed_shares = int(abi_decode(["uint256"], mc_results[9][1])[0])
 
             excess_or_deficit_wei = current_bond_wei - required_bond_wei
@@ -1157,13 +1128,19 @@ class CSMClient:
                 steth, distributed_shares, block_identifier=block_number
             )
 
+            addresses = {
+                "manager": no_data["manager_address"],
+                "proposed_manager": no_data["proposed_manager_address"],
+                "reward": no_data["reward_address"],
+                "proposed_reward": no_data["proposed_reward_address"],
+                "extended_manager_permissions": no_data["extended_manager_permissions"],
+            }
             health = classify_operator_health(
                 {
                     **no_data,
                     "unbonded_keys_count": unbonded_keys,
                     "unbonded_keys_to_eject": unbonded_to_eject,
                     "bond_excess_or_deficit_wei": excess_or_deficit_wei,
-                    "bond_excess_or_deficit_eth": wei_to_eth(excess_or_deficit_wei),
                     "locked_bond_wei": locked_bond_wei,
                     "locked_bond_until": locked_until,
                     "locked_bond_expired": locked_expired,
@@ -1192,13 +1169,21 @@ class CSMClient:
                     "target_limit_mode": no_data["target_limit_mode"],
                     "used_priority_queue": no_data["used_priority_queue"],
                 },
-                "addresses": {
-                    "manager": no_data["manager_address"],
-                    "proposed_manager": no_data["proposed_manager_address"],
-                    "reward": no_data["reward_address"],
-                    "proposed_reward": no_data["proposed_reward_address"],
-                    "extended_manager_permissions": no_data["extended_manager_permissions"],
-                },
+                "addresses": addresses,
+                "account_roles": describe_account_roles(addresses),
+                "claim_permissions": claim_permissions(
+                    addresses,
+                    Web3.to_checksum_address(abi_decode(["address"], mc_results[10][1])[0])
+                    if mc_results[10][0] and mc_results[10][1]
+                    else None,
+                ),
+                "bond_assessment": assess_bond(
+                    excess_or_deficit_wei=excess_or_deficit_wei,
+                    locked_wei=locked_bond_wei,
+                    locked_expired=locked_expired,
+                    bond_debt_wei=bond_debt_wei,
+                    claimable_shares=claimable_bond_shares,
+                ),
                 "bond": {
                     "curve_id": curve_id,
                     "current_eth": wei_to_eth(current_bond_wei),
@@ -1209,12 +1194,15 @@ class CSMClient:
                     "excess_or_deficit_wei": str(excess_or_deficit_wei),
                     "claimable_eth": wei_to_eth(claimable_bond_wei),
                     "claimable_wei": str(claimable_bond_wei),
+                    "claimable_shares": str(claimable_bond_shares),
                     "locked_eth": wei_to_eth(locked_bond_wei),
                     "locked_wei": str(locked_bond_wei),
                     "locked_until": locked_until,
-                    "locked_expired": locked_expired,
-                    "bond_debt_eth": wei_to_eth(bond_debt_wei),
-                    "bond_debt_wei": str(bond_debt_wei),
+                    "locked_expired": bool(locked_expired),
+                    "lock_expiry_available": locked_expired is not None,
+                    "bond_info_available": bond_debt_wei is not None,
+                    "bond_debt_eth": wei_to_eth(bond_debt_wei or 0),
+                    "bond_debt_wei": str(bond_debt_wei or 0),
                     "pending_shares_to_split": str(pending_shares_to_split),
                 },
                 "rewards": {
@@ -1224,7 +1212,7 @@ class CSMClient:
                 },
             }
 
-        return self._call_with_failover(_fetch)
+        return read(_fetch)
 
     def estimate_next_keys_bond(
         self,
@@ -1417,18 +1405,11 @@ class CSMClient:
 
             for idx, op_id in enumerate(op_ids):
                 slice_res = mc_results[idx * 7 : (idx + 1) * 7]
-                ok0, ret0 = slice_res[0]
-                ok1, ret1 = slice_res[1]
-                ok2, ret2 = slice_res[2]
-                ok3, ret3 = slice_res[3]
-                ok4, ret4 = slice_res[4]
-                ok5, ret5 = slice_res[5]
-                ok6, ret6 = slice_res[6]
-
                 if not all(ok and ret for ok, ret in slice_res[:5]):
                     failed_operator_ids.append(op_id)
                     continue
 
+                ret0, ret1, ret2, ret3, ret4 = (ret for _, ret in slice_res[:5])
                 try:
                     no_data = parse_node_operator_tuple(abi_decode(NODE_OPERATOR_ABI_TYPES, ret0))
                     current_bond_wei, required_bond_wei = (
@@ -1439,11 +1420,9 @@ class CSMClient:
                     locked_bond_wei, locked_until = (
                         int(v) for v in abi_decode(["uint128", "uint128"], ret4)
                     )
-                    locked_expired = bool(abi_decode(["bool"], ret5)[0]) if ok5 and ret5 else False
-                    if ok6 and ret6:
-                        bond_debt_wei = int(abi_decode(["uint256"] * 5, ret6)[3])
-                    else:
-                        bond_debt_wei = 0
+                    locked_expired, bond_debt_wei, _ = _decode_optional_bond_info(
+                        slice_res[5], slice_res[6]
+                    )
                 except Exception:
                     failed_operator_ids.append(op_id)
                     continue
@@ -1455,7 +1434,6 @@ class CSMClient:
                         "unbonded_keys_count": unbonded_keys,
                         "unbonded_keys_to_eject": unbonded_to_eject,
                         "bond_excess_or_deficit_wei": excess_or_deficit_wei,
-                        "bond_excess_or_deficit_eth": wei_to_eth(excess_or_deficit_wei),
                         "locked_bond_wei": locked_bond_wei,
                         "locked_bond_until": locked_until,
                         "locked_bond_expired": locked_expired,
@@ -1481,9 +1459,11 @@ class CSMClient:
                             "locked_bond_eth": wei_to_eth(locked_bond_wei),
                             "locked_bond_wei": str(locked_bond_wei),
                             "locked_bond_until": locked_until,
-                            "locked_bond_expired": locked_expired,
-                            "bond_debt_eth": wei_to_eth(bond_debt_wei),
-                            "bond_debt_wei": str(bond_debt_wei),
+                            "locked_bond_expired": bool(locked_expired),
+                            "lock_expiry_available": locked_expired is not None,
+                            "bond_info_available": bond_debt_wei is not None,
+                            "bond_debt_eth": wei_to_eth(bond_debt_wei or 0),
+                            "bond_debt_wei": str(bond_debt_wei or 0),
                         }
                     )
 
@@ -1516,8 +1496,12 @@ class CSMClient:
         node_operator_id: int,
         *,
         block_identifier: int | None = None,
+        _snapshot: _ClaimSnapshot | None = None,
     ) -> dict[str, Any]:
         """Fetch IPFS Merkle proof, verify on-chain root, and compute net claimable rewards."""
+        read = self._call_with_failover if _snapshot is None else _snapshot.read
+        if _snapshot is not None:
+            block_identifier = _snapshot.block_number
         op_id = _validate_non_negative_int(node_operator_id, "node_operator_id")
 
         def _fetch_onchain_base(w3: Web3, contracts: dict[str, Any]) -> dict[str, Any]:
@@ -1529,9 +1513,9 @@ class CSMClient:
             block_number = (
                 block_identifier if block_identifier is not None else int(w3.eth.block_number)
             )
-            csm_addr = self._addresses["csm"]
-            acc_addr = self._addresses["accounting"]
-            fd_addr = self._addresses["fee_distributor"]
+            csm_addr = csm.address
+            acc_addr = acc.address
+            fd_addr = fd.address
             base_calls: list[tuple[str, bytes]] = [
                 (csm_addr, encode_contract_call(csm, "getNodeOperatorsCount", [])),
                 (fd_addr, encode_contract_call(fd, "treeCid", [])),
@@ -1583,9 +1567,17 @@ class CSMClient:
                 "has_splits": has_splits,
             }
 
-        base = self._call_with_failover(_fetch_onchain_base)
+        base = read(_fetch_onchain_base)
         pinned_block: int = base["block_number"]
         tree_cid: str = base["tree_cid"]
+
+        def _at_proof_block(
+            call: Callable[[int | str], _T], *, before_latest: Callable[[], None] | None = None
+        ) -> _T:
+            if _snapshot is not None:
+                return call(pinned_block)
+            return _call_pinned_or_latest(call, pinned_block, before_latest=before_latest)
+
         onchain_root: str = base["onchain_root"]
         claimable_bond_shares: int = base["claimable_bond_shares"]
         claimable_bond_wei: int = base["claimable_bond_wei"]
@@ -1625,12 +1617,11 @@ class CSMClient:
                 unclaimed_shares = max(0, cum_shares - distributed_shares)
 
                 if unclaimed_shares > 0:
-                    unclaimed_wei = self._call_with_failover(
-                        lambda _w3, c: _call_pinned_or_latest(
+                    unclaimed_wei = read(
+                        lambda _w3, c: _at_proof_block(
                             lambda blk: self._shares_to_wei(
                                 c["steth"], unclaimed_shares, block_identifier=blk
                             ),
-                            pinned_block,
                         )
                     )
 
@@ -1676,13 +1667,9 @@ class CSMClient:
                         )
                         return fees_to_distribute, claimable_combined, fees_wei
 
-                    return _call_pinned_or_latest(
-                        _call, pinned_block, before_latest=_verify_root_unchanged
-                    )
+                    return _at_proof_block(_call, before_latest=_verify_root_unchanged)
 
-                unclaimed_shares, net_claimable_shares, unclaimed_wei = self._call_with_failover(
-                    _fetch_claimable
-                )
+                unclaimed_shares, net_claimable_shares, unclaimed_wei = read(_fetch_claimable)
                 bond_deficit_absorbed = (
                     claimable_bond_shares + unclaimed_shares
                 ) > net_claimable_shares
@@ -1718,9 +1705,9 @@ class CSMClient:
                             return 0
                         raise
 
-                return _call_pinned_or_latest(_call, pinned_block)
+                return _at_proof_block(_call)
 
-            fee_split_out_shares = self._call_with_failover(_fetch_split_out)
+            fee_split_out_shares = read(_fetch_split_out)
 
         total_claimable_shares = max(0, net_claimable_shares - fee_split_out_shares)
         if fee_split_out_shares > 0:
@@ -1730,12 +1717,11 @@ class CSMClient:
             )
 
         total_claimable_eth_wei = (
-            self._call_with_failover(
-                lambda _w3, c: _call_pinned_or_latest(
+            read(
+                lambda _w3, c: _at_proof_block(
                     lambda blk: self._shares_to_wei(
                         c["steth"], total_claimable_shares, block_identifier=blk
                     ),
-                    pinned_block,
                 )
             )
             if total_claimable_shares > 0
@@ -1880,7 +1866,8 @@ class CSMClient:
                         "address": mod_addr,
                         "status": STAKING_MODULE_STATUS.get(status_code, f"UNKNOWN({status_code})"),
                         "withdrawal_credentials_type": wc_type,
-                        "stake_share_limit_pct": round(share_limit_bp / 100.0, 2),
+                        "stake_share_limit_bp": share_limit_bp,
+                        "stake_share_limit_pct": share_limit_bp / 100,
                         "active_validators": active_val,
                         "stake_32eth_equiv": stake_32eth_equiv,
                         "total_stake_eth": wei_to_eth(total_stake_wei),
@@ -1914,6 +1901,9 @@ class CSMClient:
                     else 0.0
                 )
                 m["active_share_pct"] = share_pct
+                m["at_share_limit"] = at_share_limit(
+                    m["stake_32eth_equiv"], total_stake_32eth_equiv, m["stake_share_limit_bp"]
+                )
                 if m["is_target_module"]:
                     if top_up_queue is not None:
                         m["top_up_queue"] = top_up_queue
@@ -1950,14 +1940,11 @@ class CSMClient:
         data = self._call_with_failover(_fetch)
         operator_summary: dict[str, Any] | None = None
         if op_id is not None:
-            health = _call_pinned_or_latest(
-                lambda blk: self.get_node_operator_health(
-                    op_id, block_identifier=blk if isinstance(blk, int) else None
-                ),
-                data["block_number"],
-            )
+            # A newer operator snapshot cannot explain the state of an older queue.
+            health = self.get_node_operator_health(op_id, block_identifier=data["block_number"])
             operator_summary = {
                 "node_operator_id": op_id,
+                "block_number": health["block_number"],
                 "health_status": health["health"]["status"],
                 "enqueued_keys": health["keys"]["enqueued"],
                 "depositable_keys": health["keys"]["depositable"],
@@ -1988,98 +1975,3 @@ class CSMClient:
         if operator_summary is not None:
             result["operator"] = operator_summary
         return result
-
-
-def classify_deposit_queue_diagnosis(
-    *,
-    buffered_wei: int,
-    depositable_wei: int,
-    unfinalized_wq_wei: int,
-    target_module: dict[str, Any] | None,
-    operator_summary: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Classify why CSM validator keys are waiting for deposits from on-chain facts."""
-    reasons: list[str] = []
-    codes: list[str] = []
-
-    if depositable_wei == 0 and unfinalized_wq_wei > buffered_wei:
-        codes.append("WITHDRAWAL_QUEUE_ABSORBING_BUFFER")
-        reasons.append(
-            f"Lido Withdrawal Queue ({wei_to_eth(unfinalized_wq_wei):,.2f} ETH unfinalized) "
-            f"exceeds protocol buffer ({wei_to_eth(buffered_wei):,.2f} ETH), leaving "
-            "0.00 ETH depositable across all modules."
-        )
-    elif depositable_wei < 32 * 10**18:
-        codes.append("INSUFFICIENT_DEPOSITABLE_ETHER")
-        reasons.append(
-            f"Protocol depositable ETH ({wei_to_eth(depositable_wei):,.2f} ETH) is below "
-            "32 ETH required for a new validator deposit."
-        )
-
-    if target_module is not None:
-        if target_module.get("status") != "ACTIVE":
-            codes.append("MODULE_NOT_ACTIVE")
-            reasons.append(
-                f"Target StakingRouter module '{target_module.get('name')}' status is "
-                f"{target_module.get('status')} (not ACTIVE)."
-            )
-        limit_pct = float(target_module.get("stake_share_limit_pct", 0.0))
-        active_pct = float(target_module.get("active_share_pct", 0.0))
-        if limit_pct <= 0.0 or active_pct >= limit_pct:
-            codes.append("MODULE_AT_SHARE_LIMIT")
-            reasons.append(
-                f"Target module active share ({active_pct:.2f}%) is at/above its "
-                f"StakingRouter share limit ({limit_pct:.2f}%)."
-            )
-        if int(target_module.get("depositable_validators", 0)) == 0:
-            tuq = target_module.get("top_up_queue")
-            if (
-                isinstance(tuq, dict)
-                and bool(tuq.get("enabled"))
-                and int(tuq.get("length", 0)) >= int(tuq.get("limit", 0))
-            ):
-                codes.append("TOP_UP_QUEUE_FULL")
-                reasons.append(
-                    f"Target module '{target_module.get('name')}' top-up queue is full "
-                    f"({tuq.get('length')}/{tuq.get('limit')}), "
-                    "capping depositableValidatorsCount to 0 until queued top-ups drain."
-                )
-            else:
-                codes.append("NO_DEPOSITABLE_KEYS_IN_MODULE")
-                reasons.append(
-                    f"Target module '{target_module.get('name')}' currently reports 0 "
-                    "depositable validator keys in StakingRouter."
-                )
-
-    if operator_summary is not None:
-        deficit_wei = int(operator_summary.get("bond_excess_or_deficit_wei", "0"))
-        if deficit_wei < 0 or int(operator_summary.get("unbonded_keys", 0)) > 0:
-            codes.append("OPERATOR_BOND_DEFICIT_OR_UNBONDED")
-            reasons.append(
-                f"Operator #{operator_summary['node_operator_id']} has a bond deficit "
-                f"or {operator_summary.get('unbonded_keys', 0)} unbonded key(s) blocking deposits."
-            )
-        elif int(operator_summary.get("depositable_keys", 0)) == 0:
-            codes.append("OPERATOR_NO_DEPOSITABLE_KEYS")
-            reasons.append(
-                f"Operator #{operator_summary['node_operator_id']} currently has 0 "
-                "depositable keys queued."
-            )
-
-    status = "BLOCKED_OR_WAITING" if codes else "READY_FOR_DEPOSITS"
-    if not reasons:
-        reasons.append(
-            f"Protocol has {wei_to_eth(depositable_wei):,.2f} ETH depositable and target "
-            "module is ACTIVE below its StakingRouter share limit."
-        )
-
-    return {
-        "status": status,
-        "codes": codes,
-        "reasons": reasons,
-        "offchain_note": (
-            "On-chain state only: temporary module-by-module routing priority "
-            "(e.g., Depositor Bot ordering across 0x01, CMv2, and 0x02) is managed "
-            "off-chain by the Lido Depositor Bot and announced in #cs-announcements."
-        ),
-    }

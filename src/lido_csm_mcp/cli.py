@@ -8,13 +8,8 @@ import sys
 import warnings
 from typing import Any
 
-from .security import parse_allowed_operator_ids
-from .server import (
-    configure_stderr_logging,
-    create_mcp_server,
-    get_client,
-    resolve_mode,
-)
+from ._runtime import configure_stderr_logging, resolve_mode
+from ._version import __version__
 
 PART2_CLI_COMMANDS: frozenset[str] = frozenset({"prep-topup", "prep-claim", "prep-handover"})
 
@@ -42,6 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
             "'read-only' mode), or executes a one-shot JSON command when --cli is provided."
         ),
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
         "--mode",
         choices=["read-only", "full"],
@@ -58,6 +54,11 @@ def build_parser() -> argparse.ArgumentParser:
             "CSM module alias ('0x01', '0x02') or contract address "
             "(defaults to LIDO_CSM_ADDRESS or '0x01')."
         ),
+    )
+    parser.add_argument(
+        "--claim-all",
+        action="store_true",
+        help="Explicitly include all available rewards and excess bond in prep-claim.",
     )
     parser.add_argument(
         "--allowed-operators",
@@ -159,6 +160,9 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
             "(pass --mode full or set LIDO_CSM_MODE=full to enable)."
         )
 
+    from .security import parse_allowed_operator_ids
+    from .server import get_client
+
     allowed_ids = parse_allowed_operator_ids(args.allowed_operators)
     client = get_client(args.module)
     params: list[str] = list(args.params or [])
@@ -246,6 +250,7 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
             node_operator_id=op_id,
             amount=amount,
             asset=args.asset,
+            claim_all=args.claim_all,
         )
 
     if args.cli == "prep-handover":
@@ -295,12 +300,17 @@ def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.claim_all and args.cli != "prep-claim":
+        parser.error("--claim-all applies only to --cli prep-claim")
     if args.cli:
         result = _run_cli(args)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         if args.cli in PART2_CLI_COMMANDS and result.get("executable") is False:
             raise SystemExit(1)
         return
+
+    from .security import parse_allowed_operator_ids
+    from .server import create_mcp_server
 
     allowed_ids = parse_allowed_operator_ids(args.allowed_operators)
     warnings.showwarning = _stderr_showwarning

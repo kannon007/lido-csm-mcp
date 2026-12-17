@@ -12,6 +12,7 @@
    - **Default Mode (`--mode read-only`)**: Fail-closed default. Registers only the **7 Part 1 read-only inspection tools** and blocks all Part 2 CLI builders before client initialization.
    - **Opt-In Ops Mode (`--mode full`)**: Adds the 3 Part 2 unsigned transaction builders annotated with `readOnlyHint=False, destructiveHint=True, idempotentHint=False`.
    - **CLI-Only New Handover Addresses**: To mitigate indirect prompt injection, the MCP `prepare_address_handover_tx` tool **physically omits `proposed_address`** and only permits `confirm` (existing on-chain pending address) or `reset` (resets manager to existing on-chain reward address). Introducing any new address (`propose` or `change`) is **CLI-only** (`lido-csm-mcp --mode full --cli prep-handover ...`).
+   - **Operator scope**. Match chain, module and ID before using a result. A numeric allowlist alone does not bind a module or prove ownership. Version 0.4.2 MCP calls with an operator ID require an explicit or configured module. CLI users should pass `--module` explicitly.
    - **Operator Allowlist (`LIDO_CSM_OPERATOR_IDS` / `--allowed-operators`)**: Optional startup allowlist that blocks Part 2 transaction builders for any Node Operator ID outside the permitted set (preventing prompt-injected `depositETH` donations to arbitrary operator IDs).
    - **URL Secret Redaction & External Text Sanitization**: `ETH_RPC_URL` and `IPFS_GATEWAY_URL` credentials/API-key paths are stripped (`scheme://host[:port]`) from all tool outputs, logs, and exceptions. Untrusted on-chain strings (`StakingRouter.name`, `treeCid`, revert messages) are sanitized and truncated.
 3. **Zero Custody (Enforced by Recursive AST Audit in CI)**:
@@ -19,9 +20,9 @@
 4. **Full-Tree Merkle Integrity & Proxy-Safe IPFS Hardening (`merkle.py`)**:
    - Every IPFS Merkle tree is validated end-to-end **before caching**: all `tree[i]` entries strict `bytes32`, all internal nodes bottom-up `sorted_keccak(2i+1, 2i+2)`, unique `nodeOperatorId` and leaf `treeIndex` bijection, and every leaf `hash_oz_leaf == tree[treeIndex]` — defeating forged non-membership trees and cache poisoning.
    - Cache keys bind `(cid, expected_root)`. Redirects block `https -> http` downgrade, block remote-to-loopback/non-global-IP SSRF, cap at 3 hops, and close 3xx response streams without reading bodies (preventing 20 MiB cap bypass).
-5. **Zero-Contradiction Safe & Ledger Clear-Signing Verification**:
-   - Safe Transaction Builder v1.0 batches compute the exact `safe-global/safe-react-apps` `checksum.ts` (`serializeJSONObject`) Keccak-256 checksum, verify ABI re-encoding matches raw calldata byte-for-byte, and emit `"data": null` in ABI mode so Safe UI displays decoded parameters with zero checksum warnings.
-   - Every Part 2 output includes `target_verification` and `ledger_verification` with 4-character grouped checksum addresses (`0x c143 c442 ...`), 4-byte selector, value, and pinned block number.
+5. **Safe and Ledger review fields**:
+   - Safe Transaction Builder v1.0 batches compute the exact `safe-global/safe-react-apps` `checksum.ts` (`serializeJSONObject`) Keccak-256 checksum, verify ABI re-encoding matches raw calldata byte-for-byte, and emit `"data": null` in ABI mode for human review in Safe. Verify the imported values and stop on any checksum warning.
+   - For a prepared transaction, `ledger_verification` shows the network, chain ID, operator ID, target verification block, grouped addresses, 4-byte selector and value. A confirmation without a pending address returns null for the transaction and review fields.
    - `"executable"` equals `bool(simulation["ok"])`, and CLI Part 2 commands exit non-zero whenever `executable` is `false`.
 
 ## Safe Multisig & Ledger Hardware Verification Checklist
@@ -50,13 +51,17 @@ Treat all AI-generated or tool-generated transaction payloads as **untrusted unt
 3. **Verify Decoded Safe `contractMethod` & `contractInputsValues`**:
    - When importing `safe_tx_builder_json` into Safe Transaction Builder, inspect the decoded method name, `nodeOperatorId`, `value` (ETH wei), and any `proposedAddress`/`newAddress` fields.
    - Confirm Safe UI displays **no checksum mismatch warning** (`meta.checksum` matches Safe `checksum.ts`).
-   - For `prepare_claim_rewards_tx` with no explicit amount, `stETHAmount` / `wstETHAmount` is intentionally `UINT256_MAX` (`2^256 - 1`) for rebase-safe full claiming.
-4. **Verify `--chain`, `--from`, & `--value` for Ledger (`cast send`)**:
+   - For `prepare_claim_rewards_tx` with explicit `claim_all=true` and no amount, `stETHAmount` / `wstETHAmount` is intentionally `UINT256_MAX` (`2^256 - 1`) for rebase-safe full claiming.
+   - Omitting both options returns a preview. A partial amount is a cap on the combined balance and cannot reserve specific rewards. Simulation failures withhold all transaction artifacts. Successful simulation does not guarantee success at signing time.
+   - Set `LIDO_CSM_OPERATOR_SCOPES` to restrict builders to chain, module and ID together. For example, `1:0x02:0` permits only Mainnet module 0x02 operator 0. This restriction intersects with the numeric ID list. Neither setting proves consent.
+   - Set `LIDO_CSM_SENDER` to the public sending address. Require `CONFIGURED` and compare `unsigned_tx.from` to the selected wallet or Safe before signing. A role-only simulation may override the balance.
+4. **Verify `--chain`, `--from`, & `--value` for local CLI Ledger export (`cast send`)**:
    - Export `ETH_RPC_URL` in your shell (`cast` reads `ETH_RPC_URL` natively across Linux, macOS, and Windows PowerShell).
-   - Confirm `--chain 1` (Ethereum Mainnet) matches your intended network.
+   - Compare your intended chain to `ledger_verification.chain_id`, `unsigned_tx.chain_id`, Safe `chainId` and `--chain` (Ethereum Mainnet `1`, Hoodi `560048`).
    - Confirm `--value <N>wei` is present **only** for `depositETH` and matches your intended ETH top-up.
-   - Confirm every character of the grouped target/beneficiary/new address on the physical Ledger device screen before approving.
+   - Check what your device actually displays. The host summary cannot guarantee device decoding. Stop if critical details cannot be verified independently.
 5. **Confirm `executable == true`, `simulation.ok == true`, & Authorized Caller**:
+   - For claims, compare `merkle_proof_meta.block_number` and `target_verification.block_number`. A nonempty proof requires both `root_verified_onchain` and `locally_verified`. Review `simulation.block_identifier` separately as described in the [signing guide](docs/signing-workflow.md).
    - Verify `executable` is `true`, inspect `warnings`, and verify your signing address is listed in `unsigned_tx.eligible_callers` (including custom rewards claimers) or matches `required_caller`.
 
 ## Reporting a Vulnerability

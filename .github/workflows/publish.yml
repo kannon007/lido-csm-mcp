@@ -23,17 +23,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          body: |
-            ## lido-csm-mcp ${{ github.ref_name }}
-
-            Non-custodial 2-part MCP Server & CLI for **Lido Community Staking Module (`0x01` & `0x02` CSM v3)** on Ethereum Mainnet and Hoodi Testnet.
-
-            ### Highlights
-            - **Strict 2-Part Non-Custodial Boundary**: `--mode read-only` / `LIDO_CSM_MODE=read-only` physically removes all transaction builders; zero private keys anywhere in the codebase.
-            - **Full CSM v3 Parity**: Atomic Multicall3 snapshots for the 16-field `NodeOperator` struct (`usedPriorityQueue`), exact ETH wei `BondLockData.amount`, `isLockExpired`, and dynamic `QUEUE_LOWEST_PRIORITY()`.
-            - **Hardened IPFS Merkle Proof Verification**: HTTPS-only gateways (loopback allowed), redirect validation, 20 MiB cap, `tree[0] == FEE_DISTRIBUTOR.treeRoot()` check, and local OpenZeppelin double-keccak proof verification.
-            - **Live-Simulated Safe & Ledger TX Prep**: `depositETH` bond top-ups (with `+0.0001 ETH` stETH-rounding safety buffer), rebase-safe `UINT256_MAX` reward claims (`stETH` / `wstETH` / `unstETH`), and 2-step / EMP address handovers exported as Safe Transaction Builder v1.0 JSON + `cast send --ledger --chain`.
-            - **Zero-Mock Test Suite**: 123 tests against live Ethereum Mainnet, Hoodi Testnet, live IPFS, and local TCP fault servers (enforced by AST zero-mock & zero-private-key audits).
+          body_path: CHANGELOG.md
 
   build-and-publish:
     name: Build and publish to PyPI
@@ -59,6 +49,21 @@ jobs:
           python -m pip install --upgrade pip build twine
           python -m build
           twine check dist/*
+
+      - name: Verify installed wheel and CLI version
+        run: |
+          python -m pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          python - <<'PY'
+          from importlib.metadata import version
+          from subprocess import check_output
+          from lido_csm_mcp import CSMClient, create_mcp_server, __version__
+
+          assert version("lido-csm-mcp") == __version__
+          assert check_output(["lido-csm-mcp", "--version"], text=True).strip() == f"lido-csm-mcp {__version__}"
+          create_mcp_server("read-only")
+          PY
+          lido-csm-mcp --help
 
       - name: Publish package to PyPI (Trusted Publisher)
         uses: pypa/gh-action-pypi-publish@release/v1

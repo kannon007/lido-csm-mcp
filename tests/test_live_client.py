@@ -13,6 +13,7 @@ from web3.exceptions import ContractLogicError
 from lido_csm_mcp.abi import CSM_MODULES, ZERO_ADDRESS, wei_to_eth
 from lido_csm_mcp.client import (
     CSMClient,
+    _decode_optional_bond_info,
     classify_deposit_queue_diagnosis,
     classify_operator_health,
 )
@@ -26,8 +27,39 @@ ADDR_PROPOSED = "0x3333333333333333333333333333333333333333"
 ADDR_CUSTOM_CSM = "0x9999999999999999999999999999999999999999"
 
 
+def _check_operator_report(report: dict[str, Any]) -> None:
+    addresses = report["addresses"]
+    extended = addresses["extended_manager_permissions"]
+    roles = report["account_roles"]
+    assert roles["owner_address"] == addresses["manager" if extended else "reward"]
+    assert roles["owner_role"] == ("MANAGER_ADDRESS" if extended else "REWARDS_ADDRESS")
+    assert roles["pending_manager_change"] == (addresses["proposed_manager"] != ZERO_ADDRESS)
+    assert roles["pending_rewards_change"] == (addresses["proposed_reward"] != ZERO_ADDRESS)
+    bond = report["bond"]
+    assessment = report["bond_assessment"]
+    assert assessment["has_deficit"] == (int(bond["current_wei"]) < int(bond["required_wei"]))
+    assert assessment["has_claimable_bond"] == (int(bond["claimable_shares"]) > 0)
+    if assessment["has_bond_debt"] is not None:
+        assert assessment["has_bond_debt"] == (int(bond["bond_debt_wei"]) > 0)
+    if assessment["has_active_lock"] is not None:
+        assert assessment["has_active_lock"] == (
+            int(bond["locked_wei"]) > 0 and not bond["locked_expired"]
+        )
+
+
 class TestClassifyOperatorHealthPure:
-    """Pure deterministic unit tests for operator health classification (zero mocks)."""
+    def test_unavailable_optional_calls_are_distinct_from_zero(self) -> None:
+        missing = (False, b"")
+        assert _decode_optional_bond_info(missing, missing) == (None, None, 0)
+        assert _decode_optional_bond_info((True, bytes(32)), (True, bytes(160))) == (False, 0, 0)
+
+    def test_missing_optional_reads_do_not_assert_an_active_lock(self) -> None:
+        result = classify_operator_health(
+            {"locked_bond_wei": 1, "locked_bond_expired": None, "bond_debt_wei": None}
+        )
+        assert result["status"] == "WARNING"
+        assert len(result["alerts"]) == 2
+        assert not any("penalty active" in alert for alert in result["alerts"])
 
     def test_healthy_operator(self) -> None:
         res = classify_operator_health(
@@ -86,7 +118,7 @@ class TestClassifyOperatorHealthPure:
             }
         )
         assert res["status"] == "ACTION_REQUIRED"
-        assert any("Bond deficit" in a for a in res["alerts"])
+        assert any("Bond deficit of 0.000000000000000001 ETH" in a for a in res["alerts"])
 
     def test_active_vs_expired_locked_bond(self) -> None:
         active = classify_operator_health(
@@ -189,11 +221,9 @@ class TestClientConfigAndValidation:
         monkeypatch.setenv("LIDO_CSM_ADDRESS", ADDR_CUSTOM_CSM)
 
         c01 = CSMClient(rpc_urls=[MAINNET_RPC_PRIMARY], module="0x01")
-        assert c01.csm_address == Web3.to_checksum_address(CSM_MODULES["0x01"])
         assert c01.module == "0x01"
 
         c02 = CSMClient(rpc_urls=[MAINNET_RPC_PRIMARY], module="0x02")
-        assert c02.csm_address == Web3.to_checksum_address(CSM_MODULES["0x02"])
         assert c02.module == "0x02"
 
         c_default = CSMClient(rpc_urls=[MAINNET_RPC_PRIMARY], module=None)
@@ -240,6 +270,7 @@ class TestLiveMainnetAndHoodiClient:
         ):
             summary = client.get_csm_module_summary()
             assert summary["module"] == expected_mod
+            assert client.csm_address == Web3.to_checksum_address(CSM_MODULES[expected_mod])
             assert summary["chain_id"] == 1
             assert summary["block_number"] > 20_000_000
             assert summary["initialized_version"] >= 3
@@ -258,7 +289,10 @@ class TestLiveMainnetAndHoodiClient:
         hoodi_0x01_client: CSMClient,
         hoodi_0x02_client: CSMClient,
     ) -> None:
-        for client in (hoodi_0x01_client, hoodi_0x02_client):
+        for alias, client in (("0x01", hoodi_0x01_client), ("0x02", hoodi_0x02_client)):
+            assert (
+                CSMClient(rpc_urls=client._rpc_urls, module=alias).csm_address == client.csm_address
+            )
             summary = client.get_csm_module_summary()
             assert summary["chain_id"] == 560048
             assert summary["initialized_version"] >= 3
@@ -274,6 +308,7 @@ class TestLiveMainnetAndHoodiClient:
         mainnet_0x01_samples: dict[str, Any],
     ) -> None:
         h_healthy = mainnet_0x01_samples["op_healthy_health"]
+        _check_operator_report(h_healthy)
         assert h_healthy["module"] == "0x01"
         assert h_healthy["chain_id"] == 1
         assert isinstance(h_healthy["keys"]["used_priority_queue"], bool)
@@ -285,12 +320,14 @@ class TestLiveMainnetAndHoodiClient:
         # P0-1 regression on real locked-bond operator: amount is ETH wei, NOT stETH shares
         locked_id = mainnet_0x01_samples["op_locked_id"]
         h_locked = mainnet_0x01_client.get_node_operator_health(locked_id)
+        _check_operator_report(h_locked)
         locked_wei = int(h_locked["bond"]["locked_wei"])
         assert locked_wei > 0
         assert h_locked["bond"]["locked_eth"] == wei_to_eth(locked_wei)
 
         # Mainnet 0x02 operator health
         h_02 = mainnet_0x02_client.get_node_operator_health(0)
+        _check_operator_report(h_02)
         assert h_02["module"] == "0x02"
         assert h_02["chain_id"] == 1
         assert isinstance(h_02["keys"]["used_priority_queue"], bool)
@@ -302,6 +339,7 @@ class TestLiveMainnetAndHoodiClient:
     @pytest.mark.testnet
     def test_live_hoodi_operator_health(self, hoodi_0x01_client: CSMClient) -> None:
         h = hoodi_0x01_client.get_node_operator_health(0)
+        _check_operator_report(h)
         assert h["chain_id"] == 560048
         assert h["node_operator_id"] == 0
         assert isinstance(h["keys"]["used_priority_queue"], bool)
@@ -351,11 +389,25 @@ class TestLiveMainnetAndHoodiClient:
         assert diag_main["diagnosis"]["status"] in ("READY_FOR_DEPOSITS", "BLOCKED_OR_WAITING")
         assert "offchain_note" in diag_main["diagnosis"]
         assert diag_main["operator"]["node_operator_id"] == 0
+        assert diag_main["operator"]["block_number"] == diag_main["block_number"]
+        assert diag_main["diagnosis"]["operator_assessment"] in (
+            "REVIEW_REQUIRED",
+            "NO_CONSTRAINT_DETECTED",
+        )
 
         diag_hoodi = hoodi_0x01_client.diagnose_deposit_queue()
         assert diag_hoodi["chain_id"] == 560048
         assert diag_hoodi["target_module"] is not None
         assert "operator" not in diag_hoodi
+        assert diag_hoodi["diagnosis"]["operator_assessment"] == "NOT_CHECKED"
+        for result in (diag_main, diag_hoodi):
+            diagnosis = result["diagnosis"]
+            assert diagnosis["estimated_wait_time"] is None
+            assert diagnosis["codes"] == [
+                code
+                for scope in ("protocol", "module", "operator")
+                for code in diagnosis["constraints"][scope]
+            ]
         assert int(diag_hoodi["protocol_buffer"]["buffered_wei"]) >= 0
 
     @pytest.mark.mainnet

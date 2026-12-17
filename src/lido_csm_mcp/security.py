@@ -139,6 +139,14 @@ def parse_allowed_operator_ids(raw: str | None = None) -> frozenset[int] | None:
     return frozenset(ids)
 
 
+class TransactionRequestError(ValueError):
+    """A controlled rejection safe to expose without RPC diagnostics."""
+
+    def __init__(self, status: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
 def enforce_allowed_operator_id(
     node_operator_id: int,
     allowed_ids: frozenset[int] | None = None,
@@ -146,8 +154,28 @@ def enforce_allowed_operator_id(
     """Raise ``ValueError`` if an operator allowlist is active and excludes ``node_operator_id``."""
     effective = allowed_ids if allowed_ids is not None else parse_allowed_operator_ids()
     if effective is not None and node_operator_id not in effective:
-        allowed_str = ", ".join(str(i) for i in sorted(effective))
-        raise ValueError(
+        raise TransactionRequestError(
+            "OPERATOR_SCOPE_DENIED",
             f"Node Operator #{node_operator_id} is blocked by LIDO_CSM_OPERATOR_IDS allowlist "
-            f"(permitted IDs: {allowed_str})."
+            "Do not retry with a different operator.",
         )
+
+
+OperatorScope = tuple[int, str, int]
+
+
+def operator_scopes() -> frozenset[OperatorScope] | None:
+    """Optional additional transaction restriction. Never widen a numeric allowlist."""
+    from .abi import resolve_csm_address
+
+    raw = os.environ.get("LIDO_CSM_OPERATOR_SCOPES")
+    if raw is None:
+        return None
+    scopes = set()
+    for item in raw.split(","):
+        match = re.fullmatch(r"([0-9]+):([^:,]+):([0-9]+)", item.strip())
+        if not match or not int(match[1]):
+            raise ValueError("LIDO_CSM_OPERATOR_SCOPES requires chain:module:operator entries.")
+        chain = int(match[1])
+        scopes.add((chain, resolve_csm_address(match[2], chain_id=chain), int(match[3])))
+    return frozenset(scopes)

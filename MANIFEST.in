@@ -1,0 +1,4 @@
+include CHANGELOG.md
+include SECURITY.md
+include docs/*.md
+include docs/assets/demo.gif

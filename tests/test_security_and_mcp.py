@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from lido_csm_mcp import __version__
 from lido_csm_mcp.server import create_mcp_server
 
 PART1_TOOLS = {
@@ -63,6 +64,12 @@ FORBIDDEN_MOCK_IDENTIFIERS = frozenset(
         "mocker",
     }
 )
+
+
+def test_cli_reports_package_version() -> None:
+    result = _run_cli_subprocess(["--version"])
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == f"lido-csm-mcp {__version__}"
 
 
 def _list_tool_names(server: object) -> set[str]:
@@ -223,7 +230,15 @@ class TestLiveCliAndMcpStdioE2E:
         # Part 1: operator, bond, find, at-risk, rewards
         p_op = _run_cli_subprocess(["--cli", "operator", deficit_id])
         assert p_op.returncode == 0, p_op.stderr
-        assert json.loads(p_op.stdout)["node_operator_id"] == int(deficit_id)
+        d_op = json.loads(p_op.stdout)
+        assert d_op["node_operator_id"] == int(deficit_id)
+        assert d_op["bond_assessment"]["has_deficit"] == (
+            int(d_op["bond"]["excess_or_deficit_wei"]) < 0
+        )
+        assert d_op["account_roles"]["owner_address"] in (
+            d_op["addresses"]["manager"],
+            d_op["addresses"]["reward"],
+        )
 
         p_bond = _run_cli_subprocess(["--cli", "bond", healthy_id, "2"])
         assert p_bond.returncode == 0, p_bond.stderr
@@ -312,6 +327,7 @@ class TestLiveCliAndMcpStdioE2E:
             init_resp = _recv_jsonrpc()
             assert init_resp.get("id") == 1
             assert "result" in init_resp
+            assert init_resp["result"]["serverInfo"]["version"] == __version__
 
             _send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 

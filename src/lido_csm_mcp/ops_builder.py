@@ -5,15 +5,17 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 import re
 import time
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from web3 import Web3
 
 if TYPE_CHECKING:
     from eth_typing import ChecksumAddress
+    from web3.types import TxParams
 
 from .abi import (
     ACCOUNTING_WRITE_ABI,
@@ -27,13 +29,15 @@ from .abi import (
     wei_to_eth_str,
 )
 from .security import (
+    TransactionRequestError,
     enforce_allowed_operator_id,
     format_address_groups,
+    operator_scopes,
     sanitize_external_text,
 )
 
 if TYPE_CHECKING:
-    from .client import CSMClient
+    from .client import CSMClient, _ClaimSnapshot
 
 logger = logging.getLogger("lido_csm_mcp")
 
@@ -324,6 +328,9 @@ def build_cast_ledger_command(
 
 def _build_ledger_verification(
     *,
+    chain_id: int,
+    block_number: int,
+    node_operator_id: int,
     to: str,
     data_hex: str,
     value_wei: int,
@@ -332,11 +339,15 @@ def _build_ledger_verification(
     eligible_callers: list[str] | None = None,
     extra_addresses: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Build hardware-wallet clear-signing verification fields with 4-char grouped addresses."""
+    """Return the operator's review fields. The block refers to target verification."""
     block: dict[str, Any] = {
         "to": to,
         "to_grouped": format_address_groups(to),
+        "network": {1: "Ethereum Mainnet", 560048: "Hoodi"}.get(chain_id, "Custom"),
+        "chain_id": chain_id,
         "selector": data_hex[:10].lower(),
+        "block_number": block_number,
+        "node_operator_id": node_operator_id,
         "function": function_signature,
         "value_wei": str(value_wei),
         "value_eth": wei_to_eth_str(value_wei),
@@ -355,6 +366,20 @@ def _build_ledger_verification(
     return block
 
 
+def withheld(status: str, next_step: str, **details: Any) -> dict[str, Any]:
+    """Non-executable response shared by previews and failed simulations."""
+    return {
+        **details,
+        "status": status,
+        "next_step": next_step,
+        "executable": False,
+        "unsigned_tx": None,
+        "ledger_verification": None,
+        "safe_tx_builder_json": None,
+        "cast_ledger_command": None,
+    }
+
+
 class CSMOpsBuilder:
     """Builds unsigned, LidoLocator-pinned, eth_call-simulated operational transactions."""
 
@@ -363,9 +388,72 @@ class CSMOpsBuilder:
         client: CSMClient,
         *,
         allowed_operator_ids: frozenset[int] | None = None,
+        expected_chain_id: int | None = None,
+        export_cast: bool = True,
     ) -> None:
         self._client = client
         self._allowed_operator_ids = allowed_operator_ids
+        self._scopes = operator_scopes()
+        self._expected_chain_id = expected_chain_id
+        self._export_cast = export_cast
+        sender = os.environ.get("LIDO_CSM_SENDER")
+        self._sender: str | None = None
+        if sender is not None:
+            if (
+                not Web3.is_address(sender)
+                or (sender != sender.lower() and not Web3.is_checksum_address(sender))
+                or Web3.to_checksum_address(sender) == ZERO_ADDRESS
+            ):
+                raise TransactionRequestError(
+                    "INVALID_SENDER", "Set LIDO_CSM_SENDER to a valid nonzero public address."
+                )
+            self._sender = Web3.to_checksum_address(sender)
+
+    def _caller(self, role: str, warnings: list[str], allowed: list[str] | None = None) -> str:
+        if self._sender is None:
+            warnings.append(
+                "Role simulation only. No wallet configured. Set LIDO_CSM_SENDER to the "
+                "sending account or Safe address and simulate again before signing."
+            )
+            return role
+        if allowed is not None and self._sender not in allowed:
+            raise TransactionRequestError(
+                "SENDER_MISMATCH", "Configured sender is not a verified caller for this action."
+            )
+        return self._sender
+
+    def _check_target(self, target: dict[str, Any], op_id: int) -> None:
+        chain = target["chain_id"]
+        if self._expected_chain_id is not None and chain != self._expected_chain_id:
+            raise TransactionRequestError(
+                "CHAIN_MISMATCH", "Unexpected transaction network. Check the configured RPC."
+            )
+        if self._scopes is not None and (chain, target["csm_address"], op_id) not in self._scopes:
+            raise TransactionRequestError(
+                "OPERATOR_SCOPE_DENIED",
+                "Transaction blocked by LIDO_CSM_OPERATOR_SCOPES. Stop here. "
+                "Do not retry or substitute another module, network or operator.",
+            )
+
+    def _simulation_failure(
+        self,
+        action: str,
+        op_id: int,
+        target: dict[str, Any],
+        simulation: dict[str, Any],
+        warnings: list[str],
+    ) -> dict[str, Any]:
+        return withheld(
+            "SIMULATION_FAILED",
+            "Review the failed simulation before preparing a new transaction.",
+            action=action,
+            module=self._client.module,
+            node_operator_id=op_id,
+            chain_id=target["chain_id"],
+            target_verification=target,
+            simulation=simulation,
+            warnings=[*warnings, "Simulation failed. No transaction was exported."],
+        )
 
     def _simulate_call(
         self,
@@ -375,8 +463,10 @@ class CSMOpsBuilder:
         value_wei: int = 0,
         use_balance_override: bool = False,
         block_identifier: int | str = "latest",
+        *,
+        snapshot: _ClaimSnapshot | None = None,
     ) -> dict[str, Any]:
-        from .client import _is_block_state_unavailable, _is_contract_revert
+        from .client import _is_contract_revert
 
         tx_params: dict[str, Any] = {
             "from": caller,
@@ -386,36 +476,28 @@ class CSMOpsBuilder:
         if value_wei > 0:
             tx_params["value"] = value_wei
 
-        def _run_eth_call(
-            blk: int | str,
-            state_override: dict[str, Any] | None = None,
-        ) -> tuple[bytes, int | str]:
-            try:
-                return self._client.eth_call(tx_params, blk, state_override), blk
-            except Exception as exc:
-                if isinstance(blk, int) and _is_block_state_unavailable(exc):
-                    return self._client.eth_call(tx_params, "latest", state_override), "latest"
-                raise
+        context = {
+            "caller": caller,
+            "caller_source": "CONFIGURED" if self._sender else "ROLE_ONLY",
+            "block_identifier": block_identifier,
+            "state_override_used": False,
+        }
 
         if use_balance_override:
             state_override = {caller: {"balance": hex(value_wei + 10**18)}}
             try:
-                raw_result, used_blk = _run_eth_call(block_identifier, state_override)
+                raw_result = self._client.eth_call(tx_params, block_identifier, state_override)
                 return {
+                    **context,
                     "ok": True,
-                    "caller": caller,
-                    "block_identifier": used_blk,
                     "state_override_used": True,
                     "return_data": _bytes_to_0x_hex(raw_result),
                 }
             except Exception as override_exc:
-                # Never fall back on a genuine EVM revert — falling back without balance override
-                # masks the real contract revert behind an RPC "insufficient funds" error.
                 if _is_contract_revert(override_exc):
                     return {
+                        **context,
                         "ok": False,
-                        "caller": caller,
-                        "block_identifier": block_identifier,
                         "state_override_used": True,
                         "error": sanitize_external_text(override_exc, max_len=240),
                     }
@@ -425,26 +507,17 @@ class CSMOpsBuilder:
                 )
 
         try:
-            raw_result, used_blk = _run_eth_call(block_identifier)
-            result: dict[str, Any] = {
-                "ok": True,
-                "caller": caller,
-                "block_identifier": used_blk,
-                "return_data": _bytes_to_0x_hex(raw_result),
-            }
-            if use_balance_override:
-                result["state_override_used"] = False
-            return result
+            if snapshot is not None:
+                raw_result = bytes(
+                    snapshot.w3.eth.call(cast("TxParams", tx_params), snapshot.block_number)
+                )
+            else:
+                raw_result = self._client.eth_call(tx_params, block_identifier)
+            return {**context, "ok": True, "return_data": _bytes_to_0x_hex(raw_result)}
         except Exception as exc:
-            result = {
-                "ok": False,
-                "caller": caller,
-                "block_identifier": block_identifier,
-                "error": sanitize_external_text(exc, max_len=240),
-            }
-            if use_balance_override:
-                result["state_override_used"] = False
-            return result
+            if snapshot is not None and not _is_contract_revert(exc):
+                raise
+            return {**context, "ok": False, "error": sanitize_external_text(exc, max_len=240)}
 
     def prepare_bond_topup_tx(
         self,
@@ -456,6 +529,7 @@ class CSMOpsBuilder:
         enforce_allowed_operator_id(op_id, self._allowed_operator_ids)
 
         target_verification = self._client.verify_pinned_targets(require_accounting=True)
+        self._check_target(target_verification, op_id)
         chain_id: int = target_verification["chain_id"]
         pinned_block: int = target_verification["block_number"]
         accounting_addr = _validate_checksum_address(
@@ -507,21 +581,28 @@ class CSMOpsBuilder:
         reward_addr = _validate_checksum_address(
             addrs.get("reward") or ZERO_ADDRESS, "reward_address"
         )
-        caller = manager_addr if manager_addr != ZERO_ADDRESS else reward_addr
+        caller = self._caller(
+            manager_addr if manager_addr != ZERO_ADDRESS else reward_addr, warnings
+        )
+        if self._sender is None:
+            warnings.append("Balance override requested. This simulation cannot verify funding.")
+        elif caller not in (manager_addr, reward_addr):
+            warnings.append(
+                "Sender differs from both operator addresses. This payment funds "
+                "the operator and grants no withdrawal rights."
+            )
 
         simulation = self._simulate_call(
             to=accounting_addr,
             data_hex=data_hex,
             caller=caller,
             value_wei=value_wei,
-            use_balance_override=True,
+            use_balance_override=self._sender is None,
             block_identifier=pinned_block,
         )
-        executable = bool(simulation.get("ok"))
-        if not executable:
-            warnings.append(
-                "On-chain eth_call simulation failed; transaction is marked executable=false "
-                "and must NOT be signed until the failure is resolved."
+        if simulation.get("ok") is not True:
+            return self._simulation_failure(
+                "bond_topup", op_id, target_verification, simulation, warnings
             )
 
         topup_eth_str = wei_to_eth_str(value_wei)
@@ -538,18 +619,27 @@ class CSMOpsBuilder:
             contract_method=contract_method,
             contract_inputs_values=contract_inputs_values,
         )
-        cast_cmd = build_cast_ledger_command(
-            to=accounting_addr,
-            value_wei=value_wei,
-            data_hex=data_hex,
-            chain_id=chain_id,
-            signature="depositETH(uint256)",
-            scalar_args=[str(op_id)],
+        cast_cmd = (
+            build_cast_ledger_command(
+                to=accounting_addr,
+                value_wei=value_wei,
+                data_hex=data_hex,
+                chain_id=chain_id,
+                caller=caller,
+                signature="depositETH(uint256)",
+                scalar_args=[str(op_id)],
+            )
+            if self._export_cast
+            else None
         )
         ledger_verification = _build_ledger_verification(
+            chain_id=chain_id,
+            block_number=pinned_block,
+            node_operator_id=op_id,
             to=accounting_addr,
             data_hex=data_hex,
             value_wei=value_wei,
+            expected_caller=caller,
             function_signature="depositETH(uint256)",
             extra_addresses={
                 "beneficiary_manager": manager_addr,
@@ -562,7 +652,7 @@ class CSMOpsBuilder:
             "module": self._client.module,
             "chain_id": chain_id,
             "node_operator_id": op_id,
-            "executable": executable,
+            "executable": True,
             "warnings": warnings,
             "addresses": {
                 "manager": manager_addr,
@@ -578,11 +668,14 @@ class CSMOpsBuilder:
                 ),
                 "excess_or_deficit_wei": str(deficit_wei),
                 "topup_eth": topup_eth_str,
+                "rounding_buffer_wei": str(_TOPUP_ROUNDING_BUFFER_WEI if amount_eth is None else 0),
+                "amount_source": "AUTO_DEFICIT" if amount_eth is None else "EXPLICIT",
                 "topup_wei": str(value_wei),
             },
             "target_verification": target_verification,
             "ledger_verification": ledger_verification,
             "unsigned_tx": {
+                "from": simulation["caller"],
                 "chain_id": chain_id,
                 "to": accounting_addr,
                 "value_wei": str(value_wei),
@@ -600,11 +693,17 @@ class CSMOpsBuilder:
         node_operator_id: int,
         amount: str | Decimal | int | float | None = None,
         asset: str = "steth",
+        *,
+        claim_all: bool = False,
     ) -> dict[str, Any]:
         """Prepare an unsigned CSAccounting.claimRewards{StETH,WstETH,UnstETH} transaction."""
         op_id = _validate_non_negative_int(node_operator_id, "node_operator_id")
         enforce_allowed_operator_id(op_id, self._allowed_operator_ids)
 
+        if not isinstance(claim_all, bool) or (claim_all and amount is not None):
+            raise TransactionRequestError(
+                "CLAIM_INTENT_CONFLICT", "Choose either an explicit amount or claim_all=True."
+            )
         if not isinstance(asset, str):
             raise ValueError(f"Unsupported claim asset: {asset!r}")
         asset_norm = asset.strip().lower()
@@ -613,17 +712,28 @@ class CSMOpsBuilder:
                 f"Unsupported claim asset: {asset!r}. Must be one of 'steth', 'wsteth', 'unsteth'."
             )
 
-        target_verification = self._client.verify_pinned_targets(require_accounting=True)
+        return self._client._with_claim_snapshot(
+            lambda snapshot: self._prepare_claim_at(snapshot, op_id, amount, asset_norm, claim_all)
+        )
+
+    def _prepare_claim_at(
+        self,
+        snapshot: _ClaimSnapshot,
+        op_id: int,
+        amount: str | Decimal | int | float | None,
+        asset_norm: str,
+        claim_all: bool,
+    ) -> dict[str, Any]:
+        target_verification = snapshot.target
+        self._check_target(target_verification, op_id)
         chain_id: int = target_verification["chain_id"]
         pinned_block: int = target_verification["block_number"]
         accounting_addr = _validate_checksum_address(
             target_verification["accounting_address"], "accounting_address"
         )
 
-        rewards_info = self._client.get_unclaimed_rewards_proof(
-            op_id, block_identifier=pinned_block
-        )
-        health = self._client.get_node_operator_health(op_id, block_identifier=pinned_block)
+        rewards_info = self._client.get_unclaimed_rewards_proof(op_id, _snapshot=snapshot)
+        health = self._client.get_node_operator_health(op_id, _snapshot=snapshot)
 
         total_claimable_shares = int(rewards_info["total_claimable_shares"])
         total_claimable_eth_wei = int(rewards_info["total_claimable_eth_wei"])
@@ -646,7 +756,35 @@ class CSMOpsBuilder:
 
         warnings: list[str] = list(rewards_info.get("warnings", []))
 
+        impact = {
+            "claimable_bond_shares": rewards_info["claimable_bond_shares"],
+            "unclaimed_rewards_shares": str(unclaimed_rewards_shares),
+            "fee_split_out_shares": rewards_info["fee_split_out_shares"],
+            "net_claimable_shares": str(total_claimable_shares),
+            "net_claimable_steth_wei": str(total_claimable_eth_wei),
+            "claimable_bond_eth": rewards_info["claimable_bond_eth"],
+            "unclaimed_rewards_eth": rewards_info["unclaimed_rewards_eth"],
+            "full_balance_requested": claim_all,
+        }
+        if amount is None and not claim_all:
+            return withheld(
+                "CLAIM_INTENT_REQUIRED",
+                "Ask for an exact amount or explicit approval to include all excess bond. "
+                "Claims draw from one balance. A rewards-only payout is not guaranteed.",
+                action="claim_rewards",
+                module=self._client.module,
+                chain_id=chain_id,
+                node_operator_id=op_id,
+                asset=asset_norm,
+                block_number=pinned_block,
+                recipient=health["addresses"]["reward"],
+                claim_preview=impact,
+                warnings=warnings,
+            )
         if amount is None:
+            warnings.append(
+                "Full claim includes available excess bond. Amount may change before execution."
+            )
             amount_param_wei = UINT256_MAX
             claim_mode = "full_max_uint256"
             requested_display = (
@@ -657,16 +795,23 @@ class CSMOpsBuilder:
             effective_steth_wei = total_claimable_eth_wei
         else:
             amount_param_wei = eth_to_wei(amount)
+            available = (
+                total_claimable_shares if asset_norm == "wsteth" else total_claimable_eth_wei
+            )
+            if amount_param_wei == UINT256_MAX or amount_param_wei > available:
+                raise TransactionRequestError(
+                    "AMOUNT_EXCEEDS_AVAILABLE",
+                    "Requested amount exceeds the current net claimable balance.",
+                )
             claim_mode = "partial"
             unit = "wstETH" if asset_norm == "wsteth" else "stETH"
             requested_display = f"{wei_to_eth_str(amount_param_wei)} {unit}"
-            # BondCore.sol:131-137 clamps partial claims to available claimable stETH.
-            effective_steth_wei = min(amount_param_wei, total_claimable_eth_wei)
+            effective_steth_wei = amount_param_wei
 
         if asset_norm == "unsteth":
             if amount is not None and amount_param_wei < total_claimable_eth_wei:
                 rounded_steth_wei = self._client.round_trip_steth_shares_wei(
-                    effective_steth_wei, block_identifier=pinned_block
+                    effective_steth_wei, _snapshot=snapshot
                 )
             else:
                 rounded_steth_wei = effective_steth_wei
@@ -715,7 +860,7 @@ class CSMOpsBuilder:
             amount_input_name = "stETHAmount"
             amount_unit = "steth"
 
-        accounting_write = self._client.w3.eth.contract(
+        accounting_write = snapshot.w3.eth.contract(
             address=accounting_addr, abi=ACCOUNTING_WRITE_ABI
         )
         data_hex = encode_contract_call_hex(
@@ -727,31 +872,23 @@ class CSMOpsBuilder:
         addrs = health["addresses"]
         reward_addr = _validate_checksum_address(addrs["reward"], "reward_address")
         manager_addr = _validate_checksum_address(addrs["manager"], "manager_address")
-        custom_claimer = self._client.get_custom_rewards_claimer(
-            op_id, block_identifier=pinned_block
-        )
-
-        eligible_callers: list[str] = [reward_addr]
-        if manager_addr.lower() != reward_addr.lower():
-            eligible_callers.append(manager_addr)
-        if custom_claimer is not None and all(
-            custom_claimer.lower() != existing.lower() for existing in eligible_callers
-        ):
-            eligible_callers.append(custom_claimer)
+        permissions = health["claim_permissions"]
+        custom_claimer = permissions["custom_rewards_claimer"]
+        eligible_callers = permissions["eligible_callers"]
+        caller = self._caller(reward_addr, warnings, eligible_callers)
 
         simulation = self._simulate_call(
             to=accounting_addr,
             data_hex=data_hex,
-            caller=reward_addr,
+            caller=caller,
             value_wei=0,
             use_balance_override=False,
             block_identifier=pinned_block,
+            snapshot=snapshot,
         )
-        executable = bool(simulation.get("ok"))
-        if not executable:
-            warnings.append(
-                "On-chain eth_call simulation failed; transaction is marked executable=false "
-                "and must NOT be signed until the failure is resolved."
+        if simulation.get("ok") is not True:
+            return self._simulation_failure(
+                "claim_rewards", op_id, target_verification, simulation, warnings
             )
 
         description = (
@@ -775,19 +912,27 @@ class CSMOpsBuilder:
             contract_method=contract_method,
             contract_inputs_values=contract_inputs_values,
         )
-        cast_cmd = build_cast_ledger_command(
-            to=accounting_addr,
-            value_wei=0,
-            data_hex=data_hex,
-            chain_id=chain_id,
-            caller=eligible_callers[0] if len(eligible_callers) == 1 else None,
+        cast_cmd = (
+            build_cast_ledger_command(
+                to=accounting_addr,
+                value_wei=0,
+                data_hex=data_hex,
+                chain_id=chain_id,
+                caller=caller,
+            )
+            if self._export_cast
+            else None
         )
         fn_sig = f"{fn_name}(uint256,uint256,uint256,bytes32[])"
         ledger_verification = _build_ledger_verification(
+            chain_id=chain_id,
+            block_number=pinned_block,
+            node_operator_id=op_id,
             to=accounting_addr,
             data_hex=data_hex,
             value_wei=0,
             function_signature=fn_sig,
+            expected_caller=caller,
             eligible_callers=eligible_callers,
             extra_addresses={"recipient_reward": reward_addr},
         )
@@ -798,19 +943,25 @@ class CSMOpsBuilder:
             "chain_id": chain_id,
             "asset": asset_norm,
             "claim_mode": claim_mode,
+            "claim_preview": impact,
             "amount_unit": amount_unit,
             "amount_param_wei": str(amount_param_wei),
             "requested_display": requested_display,
             "node_operator_id": op_id,
-            "executable": executable,
+            "executable": True,
             "recipient": reward_addr,
             "addresses": {
                 "manager": manager_addr,
                 "reward": reward_addr,
                 "custom_rewards_claimer": custom_claimer,
+                "custom_claimer_checked": permissions["custom_claimer_checked"],
             },
             "warnings": warnings,
             "merkle_proof_meta": {
+                "block_number": rewards_info["block_number"],
+                "block_hash": target_verification["block_hash"],
+                "fee_distributor_address": target_verification["fee_distributor_address"],
+                "root_verified_onchain": rewards_info["root_verified_onchain"],
                 "tree_root": rewards_info.get("tree_root"),
                 "tree_cid": rewards_info.get("tree_cid"),
                 "cumulative_fee_shares": str(cum_shares),
@@ -822,6 +973,7 @@ class CSMOpsBuilder:
             "target_verification": target_verification,
             "ledger_verification": ledger_verification,
             "unsigned_tx": {
+                "from": simulation["caller"],
                 "chain_id": chain_id,
                 "to": accounting_addr,
                 "value_wei": "0",
@@ -877,6 +1029,7 @@ class CSMOpsBuilder:
                 )
 
         target_verification = self._client.verify_pinned_targets(require_accounting=False)
+        self._check_target(target_verification, op_id)
         chain_id: int = target_verification["chain_id"]
         pinned_block: int = target_verification["block_number"]
         csm_addr = _validate_checksum_address(target_verification["csm_address"], "csm_address")
@@ -1062,6 +1215,7 @@ class CSMOpsBuilder:
             description = f"Lido CSM confirm {role_norm} address change for Node Operator #{op_id}"
             extra_ledger_addrs[f"confirmed_{role_norm}_address"] = pending_addr
 
+        self._caller(required_caller, warnings, [required_caller])
         data_hex = encode_contract_call_hex(csm_write, fn_name, args)
         simulation = self._simulate_call(
             to=csm_addr,
@@ -1071,11 +1225,13 @@ class CSMOpsBuilder:
             use_balance_override=False,
             block_identifier=pinned_block,
         )
-        executable = bool(simulation.get("ok"))
-        if not executable:
-            warnings.append(
-                "On-chain eth_call simulation failed; transaction is marked executable=false "
-                "and must NOT be signed until the failure is resolved."
+        if simulation.get("ok") is not True:
+            return self._simulation_failure(
+                f"address_handover_{role_norm}_{action_norm}",
+                op_id,
+                target_verification,
+                simulation,
+                warnings,
             )
 
         contract_method = _abi_to_safe_contract_method(CSM_WRITE_ABI, fn_name)
@@ -1088,16 +1244,23 @@ class CSMOpsBuilder:
             contract_method=contract_method,
             contract_inputs_values=contract_inputs_values,
         )
-        cast_cmd = build_cast_ledger_command(
-            to=csm_addr,
-            value_wei=0,
-            data_hex=data_hex,
-            chain_id=chain_id,
-            caller=required_caller,
-            signature=fn_sig,
-            scalar_args=[str(a) for a in args],
+        cast_cmd = (
+            build_cast_ledger_command(
+                to=csm_addr,
+                value_wei=0,
+                data_hex=data_hex,
+                chain_id=chain_id,
+                caller=required_caller,
+                signature=fn_sig,
+                scalar_args=[str(a) for a in args],
+            )
+            if self._export_cast
+            else None
         )
         ledger_verification = _build_ledger_verification(
+            chain_id=chain_id,
+            block_number=pinned_block,
+            node_operator_id=op_id,
             to=csm_addr,
             data_hex=data_hex,
             value_wei=0,
@@ -1113,13 +1276,14 @@ class CSMOpsBuilder:
             "node_operator_id": op_id,
             "role": role_norm,
             "handover_action": action_norm,
-            "executable": executable,
+            "executable": True,
             "warnings": warnings,
             "required_caller": required_caller,
             "addresses": addrs,
             "target_verification": target_verification,
             "ledger_verification": ledger_verification,
             "unsigned_tx": {
+                "from": simulation["caller"],
                 "chain_id": chain_id,
                 "to": csm_addr,
                 "value_wei": "0",

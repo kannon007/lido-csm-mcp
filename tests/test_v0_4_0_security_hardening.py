@@ -583,7 +583,7 @@ class TestLiveV040SecurityAndProtocolHardening:
         assert custom_claimer is not None
         if int(rewards_349["total_claimable_shares"]) > 0:
             claim_tx = CSMOpsBuilder(mainnet_0x01_client).prepare_claim_rewards_tx(
-                349, asset="steth"
+                349, asset="steth", claim_all=True
             )
             assert custom_claimer in claim_tx["unsigned_tx"]["eligible_callers"]
             assert claim_tx["target_verification"]["lido_locator"] == Web3.to_checksum_address(

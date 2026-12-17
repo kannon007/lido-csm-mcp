@@ -18,6 +18,14 @@ CSM_MODULES: dict[str, str] = {
     "0x02": "0x792Cd25e4aE3578375031FB55e048E163A804F7B",
 }
 
+CSM_DEPLOYMENTS = {
+    1: CSM_MODULES,
+    560048: {
+        "0x01": "0x79CEf36D84743222f37765204Bec41E92a93E59d",
+        "0x02": "0xbb7dd81FAC80f3Effa10eA8b973c15AE65a4CAf9",
+    },
+}
+
 DEFAULT_CSM_ADDRESS = CSM_MODULES["0x01"]
 MULTICALL3_ADDRESS = "0xcA11bde05977b3631167028862bE2a173976CA11"
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
@@ -712,6 +720,12 @@ def eth_to_wei(amount: str | Decimal | int | float) -> int:
     return wei_int
 
 
+def is_zero_address(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return True
+    return value.strip().lower() == ZERO_ADDRESS.lower()
+
+
 def wei_to_eth_decimal(wei: int) -> Decimal:
     """Convert an integer wei value to an exact Decimal ETH value."""
     if isinstance(wei, bool) or not isinstance(wei, int):
@@ -733,23 +747,37 @@ def wei_to_eth(wei: int) -> float:
     return float(wei_to_eth_decimal(wei).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP))
 
 
-def resolve_csm_address(module: str = "0x01") -> str:
-    """Resolve a module alias ('0x01', '0x02') or raw address to a checksummed CSModule address."""
-    if not isinstance(module, str) or not module.strip():
-        raise ValueError(
-            f"Unknown CSM module or invalid address: {module!r}. "
-            "Use '0x01', '0x02', or a valid 0x address."
-        )
-    cleaned = module.strip()
-    key = cleaned.lower()
-    if key in CSM_MODULES:
-        return Web3.to_checksum_address(CSM_MODULES[key])
+class ModuleNetworkError(ValueError):
+    """A module selection cannot be used on the connected chain."""
+
+
+def normalize_module(module: str) -> str:
+    """Validate input without binding an alias before RPC network discovery."""
+    cleaned = module.strip() if isinstance(module, str) else ""
+    if cleaned.lower() in CSM_MODULES:
+        return cleaned.lower()
     if Web3.is_address(cleaned):
         return Web3.to_checksum_address(cleaned)
     raise ValueError(
         f"Unknown CSM module or invalid address: {module!r}. "
         "Use '0x01', '0x02', or a valid 0x address."
     )
+
+
+def resolve_csm_address(module: str = "0x01", *, chain_id: int = 1) -> str:
+    """Resolve aliases only for a known deployment. Raw custom addresses remain explicit."""
+    ref = normalize_module(module)
+    if ref in CSM_MODULES:
+        if chain_id not in CSM_DEPLOYMENTS:
+            raise ModuleNetworkError(f"No CSM aliases for chain {chain_id}. Supply a full address.")
+        return Web3.to_checksum_address(CSM_DEPLOYMENTS[chain_id][ref])
+    if chain_id in CSM_DEPLOYMENTS:
+        for network, deployments in CSM_DEPLOYMENTS.items():
+            if network != chain_id and ref in deployments.values():
+                raise ModuleNetworkError(
+                    f"Module belongs to chain {network}, RPC reports {chain_id}. Check ETH_RPC_URL."
+                )
+    return ref
 
 
 def parse_node_operator_tuple(raw: tuple[Any, ...]) -> dict[str, Any]:
@@ -772,15 +800,12 @@ def parse_node_operator_tuple(raw: tuple[Any, ...]) -> dict[str, Any]:
 
 
 def encode_contract_call(contract: Any, fn_name: str, args: list[Any]) -> bytes:
-    """Encode a contract function call into raw bytes (compatible with web3 v6 and v7)."""
+    """Encode a contract function call into raw bytes."""
     hex_data = encode_contract_call_hex(contract, fn_name, args)
     return bytes.fromhex(hex_data[2:])
 
 
 def encode_contract_call_hex(contract: Any, fn_name: str, args: list[Any]) -> str:
-    """Encode a contract function call into a 0x-prefixed hex string (web3 v6 and v7)."""
-    if hasattr(contract, "encode_abi"):
-        data = contract.encode_abi(abi_element_identifier=fn_name, args=args)
-    else:  # pragma: no cover - web3 v6 fallback
-        data = contract.encodeABI(fn_name=fn_name, args=args)
+    """Encode a contract function call into a 0x-prefixed hex string."""
+    data = contract.encode_abi(abi_element_identifier=fn_name, args=args)
     return data if data.startswith("0x") else f"0x{data}"

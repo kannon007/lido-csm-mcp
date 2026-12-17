@@ -16,6 +16,7 @@ from lido_csm_mcp.abi import (
 from lido_csm_mcp.client import CSMClient
 from lido_csm_mcp.ops_builder import (
     CSMOpsBuilder,
+    _build_ledger_verification,
     build_cast_ledger_command,
     build_safe_tx_batch,
     compute_safe_batch_checksum,
@@ -23,6 +24,38 @@ from lido_csm_mcp.ops_builder import (
 
 SAMPLE_ADDR = Web3.to_checksum_address("0x1111111111111111111111111111111111111111")
 ADDR_ACCOUNTING_SAMPLE = Web3.to_checksum_address("0x4d72BFF1BeaC69925F8Bd12526a39BAAb069e5Da")
+
+
+def _assert_review_fields(res: dict[str, Any], chain_id: int) -> None:
+    target = res["target_verification"]
+    ledger = res["ledger_verification"]
+    tx = res["unsigned_tx"]
+    assert res["chain_id"] == target["chain_id"] == tx["chain_id"] == ledger["chain_id"] == chain_id
+    assert res["safe_tx_builder_json"]["chainId"] == str(chain_id)
+    assert f"--chain {chain_id} " in res["cast_ledger_command"]
+    assert ledger["network"] == {1: "Ethereum Mainnet", 560048: "Hoodi"}[chain_id]
+    assert ledger["block_number"] == target["block_number"]
+    assert ledger["node_operator_id"] == res["node_operator_id"]
+    assert ledger["selector"] == tx["data"][:10].lower()
+    assert ledger["to"] == tx["to"]
+    assert ledger["value_wei"] == tx["value_wei"]
+
+
+@pytest.mark.parametrize(
+    "chain, name", [(1, "Ethereum Mainnet"), (560048, "Hoodi"), (31337, "Custom")]
+)
+def test_ledger_review_context(chain: int, name: str) -> None:
+    card = _build_ledger_verification(
+        chain_id=chain,
+        block_number=123,
+        node_operator_id=0,
+        to=ADDR_ACCOUNTING_SAMPLE,
+        data_hex="0x5358fbda" + "00" * 32,
+        value_wei=1,
+        function_signature="depositETH(uint256)",
+    )
+    assert (card["chain_id"], card["network"], card["selector"]) == (chain, name, "0x5358fbda")
+    assert (card["block_number"], card["node_operator_id"]) == (123, 0)
 
 
 class TestSafeBatchAndCastCommandPure:
@@ -161,7 +194,7 @@ class TestLiveBondTopupOpsBuilder:
         res = builder.prepare_bond_topup_tx(node_operator_id=deficit_id)
 
         assert res["executable"] is True
-        assert res["chain_id"] == 1
+        _assert_review_fields(res, 1)
         # Regression check: summary MUST populate non-null current/required bond from real CSMClient
         assert res["summary"]["current_bond_eth"] is not None
         assert res["summary"]["required_bond_eth"] is not None
@@ -215,10 +248,7 @@ class TestLiveBondTopupOpsBuilder:
         builder = CSMOpsBuilder(hoodi_0x01_client)
         res = builder.prepare_bond_topup_tx(node_operator_id=0, amount_eth="0.01")
 
-        assert res["chain_id"] == 560048
-        assert res["unsigned_tx"]["chain_id"] == 560048
-        assert res["safe_tx_builder_json"]["chainId"] == "560048"
-        assert "--chain 560048" in res["cast_ledger_command"]
+        _assert_review_fields(res, 560048)
         assert res["simulation"]["ok"] is True
 
 
@@ -245,9 +275,11 @@ class TestLiveClaimRewardsOpsBuilder:
     ) -> None:
         op_id = mainnet_0x01_samples["op_healthy_id"]
         builder = CSMOpsBuilder(mainnet_0x01_client)
-        res = builder.prepare_claim_rewards_tx(node_operator_id=op_id, amount=None, asset=asset)
+        res = builder.prepare_claim_rewards_tx(
+            node_operator_id=op_id, amount=None, asset=asset, claim_all=True
+        )
 
-        assert res["chain_id"] == 1
+        _assert_review_fields(res, 1)
         assert res["claim_mode"] == "full_max_uint256"
         assert res["amount_unit"] == expected_unit
         assert res["amount_param_wei"] == str(UINT256_MAX)
@@ -261,12 +293,21 @@ class TestLiveClaimRewardsOpsBuilder:
 
         # Verify encoded calldata decodes back to exact UINT256_MAX
         calldata_bytes = bytes.fromhex(res["unsigned_tx"]["data"][2:])
-        dec_op_id, dec_amt, _dec_cum, _dec_proof = abi_decode(
+        dec_op_id, dec_amt, dec_cum, dec_proof = abi_decode(
             ["uint256", "uint256", "uint256", "bytes32[]"],
             calldata_bytes[4:],
         )
         assert dec_op_id == op_id
         assert dec_amt == UINT256_MAX
+        meta = res["merkle_proof_meta"]
+        assert meta["block_number"] == res["target_verification"]["block_number"]
+        assert meta["proof_length"] == len(dec_proof)
+        assert int(meta["cumulative_fee_shares"]) == dec_cum
+        if dec_proof:
+            assert meta["root_verified_onchain"] is True
+            assert meta["locally_verified"] is True
+        else:
+            assert dec_cum == 0
 
     @pytest.mark.parametrize("asset", ["steth", "wsteth"])
     def test_live_mainnet_partial_claim_steth_and_wsteth(
@@ -300,6 +341,14 @@ class TestLiveClaimRewardsOpsBuilder:
         # Real Lido WithdrawalQueue reverts on-chain for < 100 wei and marks executable=False
         assert res["simulation"]["ok"] is False
         assert res["executable"] is False
+        assert res["status"] == "SIMULATION_FAILED"
+        for key in (
+            "unsigned_tx",
+            "safe_tx_builder_json",
+            "cast_ledger_command",
+            "ledger_verification",
+        ):
+            assert res[key] is None
 
     def test_live_mainnet_deficit_operator_cannot_claim_zero_net_rewards(
         self,
@@ -334,6 +383,7 @@ class TestLiveAddressHandoverOpsBuilder:
             proposed_address=SAMPLE_ADDR,
         )
         assert res_mgr["executable"] is True
+        _assert_review_fields(res_mgr, 1)
         assert res_mgr["simulation"]["ok"] is True
         assert res_mgr["unsigned_tx"]["function"] == "proposeNodeOperatorManagerAddressChange"
 
@@ -344,6 +394,7 @@ class TestLiveAddressHandoverOpsBuilder:
             proposed_address=SAMPLE_ADDR,
         )
         assert res_rew["executable"] is True
+        _assert_review_fields(res_rew, 1)
         assert res_rew["simulation"]["ok"] is True
         assert res_rew["unsigned_tx"]["function"] == "proposeNodeOperatorRewardAddressChange"
 
@@ -355,6 +406,7 @@ class TestLiveAddressHandoverOpsBuilder:
         )
         assert res_confirm["executable"] is False
         assert res_confirm["unsigned_tx"] is None
+        assert res_confirm["ledger_verification"] is None
         assert res_confirm["safe_tx_builder_json"] is None
         assert res_confirm["cast_ledger_command"] is None
 
@@ -373,6 +425,7 @@ class TestLiveAddressHandoverOpsBuilder:
             action="reset",
         )
         assert res_reset["executable"] is True
+        _assert_review_fields(res_reset, 1)
         assert res_reset["simulation"]["ok"] is True
         assert res_reset["unsigned_tx"]["function"] == "resetNodeOperatorManagerAddress"
 
@@ -393,6 +446,7 @@ class TestLiveAddressHandoverOpsBuilder:
             proposed_address=SAMPLE_ADDR,
         )
         assert res_change["executable"] is True
+        _assert_review_fields(res_change, 1)
         assert res_change["simulation"]["ok"] is True
         assert res_change["unsigned_tx"]["function"] == "changeNodeOperatorRewardAddress"
 
