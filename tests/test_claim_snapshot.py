@@ -33,21 +33,37 @@ def _selector(signature: str) -> bytes:
 _CSM, _ROUTER, _STETH, _REWARD = map(_address, (1, 2, 3, 4))
 _FEES = "getFeesToDistribute(uint256,uint256,bytes32[])"
 _CLAIM = "claimRewardsStETH(uint256,uint256,uint256,bytes32[])"
+_CLAIM_UNSTETH = "claimRewardsUnstETH(uint256,uint256,uint256,bytes32[])"
 
 
 class _Report:
-    def __init__(self, block: int, *, unavailable: bool = False, reorg: bool = False):
+    def __init__(
+        self,
+        block: int,
+        *,
+        unavailable: bool = False,
+        reorg: bool = False,
+        shares: int | None = None,
+        transient_null_block_once: bool = False,
+        transient_reorg_once: bool = False,
+        always_reorg: bool = False,
+    ):
         self.block = block
+        self.shares = block if shares is None else shares
         self.accounting = _address(block + 1)
         self.distributor = _address(block + 2)
-        self.tree = build_oz_standard_v1_tree([(0, block), (1, 1)])
+        self.tree = build_oz_standard_v1_tree([(0, self.shares), (1, 1)])
         self.root: str = self.tree["tree"][0]
         self.cid = _CID if block == 20 else _CID[:-1] + "a"
         self.calls: list[tuple[str, str, bytes]] = []
         self.senders: list[str] = []
         self.unavailable = unavailable
         self.reorg = reorg
+        self.transient_null_block_once = transient_null_block_once
+        self.transient_reorg_once = transient_reorg_once
+        self.always_reorg = always_reorg
         self.header_queries = 0
+        self.block_number_queries = 0
         self.ipfs_gets: list[str] = []
         uint = ["uint256"]
         addr = ["address"]
@@ -82,14 +98,18 @@ class _Report:
                 ("treeCid()", ["string"], [self.cid]),
                 ("treeRoot()", ["bytes32"], [bytes.fromhex(self.root[2:])]),
                 ("distributedShares(uint256)", uint, [0]),
-                (_FEES, uint, [block]),
+                (_FEES, uint, [self.shares]),
             ],
             self.accounting: [
                 ("getBondSummary(uint256)", uint * 2, [0, 0]),
                 ("getClaimableBondShares(uint256)", uint, [0]),
                 ("getNodeOperatorBondInfo(uint256)", uint * 5, [0] * 5),
                 ("hasSplits(uint256)", ["bool"], [False]),
-                ("getClaimableRewardsAndBondShares(uint256,uint256,bytes32[])", uint, [block]),
+                (
+                    "getClaimableRewardsAndBondShares(uint256,uint256,bytes32[])",
+                    uint,
+                    [self.shares],
+                ),
                 ("getUnbondedKeysCount(uint256)", uint, [0]),
                 ("getUnbondedKeysCountToEject(uint256)", uint, [0]),
                 ("getBondCurveId(uint256)", uint, [0]),
@@ -98,6 +118,7 @@ class _Report:
                 ("getCustomRewardsClaimer(uint256)", addr, [ZERO_ADDRESS]),
                 ("depositETH(uint256)", [], []),
                 (_CLAIM, [], []),
+                (_CLAIM_UNSTETH, uint, [42]),
             ],
         }
 
@@ -109,7 +130,10 @@ class _Report:
                 ["(bool,bytes)[]"],
                 [[(True, self._eth_call(target, payload, tag)) for target, _, payload in subcalls]],
             )
-        if to.lower() == _STETH.lower() and data[:4] == _selector("getPooledEthByShares(uint256)"):
+        if to.lower() == _STETH.lower() and data[:4] in (
+            _selector("getPooledEthByShares(uint256)"),
+            _selector("getSharesByPooledEth(uint256)"),
+        ):
             return data[4:]
         if self.unavailable and data[:4] == _selector(_FEES) and tag != "latest":
             raise ValueError("missing trie node")
@@ -144,12 +168,22 @@ class _Report:
                         case "eth_chainId":
                             result: Any = hex(_CHAIN_ID)
                         case "eth_blockNumber":
+                            report.block_number_queries += 1
                             result = hex(report.block)
                         case "eth_getBlockByNumber":
                             assert params[0] == hex(report.block)
                             report.header_queries += 1
-                            changed = report.reorg and report.header_queries > 1
-                            result = {"hash": "0x" + ("bb" if changed else "aa") * 32}
+                            if report.transient_null_block_once and report.header_queries == 1:
+                                result = None
+                            elif report.always_reorg:
+                                changed = report.header_queries % 2 == 0
+                                result = {"hash": "0x" + ("bb" if changed else "aa") * 32}
+                            elif report.transient_reorg_once:
+                                changed = report.header_queries == 2
+                                result = {"hash": "0x" + ("bb" if changed else "aa") * 32}
+                            else:
+                                changed = report.reorg and report.header_queries > 1
+                                result = {"hash": "0x" + ("bb" if changed else "aa") * 32}
                         case "eth_call":
                             tx, tag = params
                             if "from" in tx:
@@ -295,3 +329,94 @@ def test_sender_is_bound_to_simulation_and_exports(monkeypatch: pytest.MonkeyPat
             assert result["simulation"]["caller"] == result["unsigned_tx"]["from"] == sender
             assert result["ledger_verification"]["expected_caller"] == sender
             assert f"--from {sender}" in result["cast_ledger_command"]
+
+
+def test_h14_mcp_claim_all_strict_bool_matrix_and_single_rpc_transient_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from lido_csm_mcp.server import clear_client_cache, create_mcp_server
+
+    # Part 1: MCP prepare_claim_rewards_tx claim_all parameter matrix (StrictBool preserved)
+    report = _Report(20, shares=10**18)
+    clear_ipfs_cache()
+    clear_client_cache()
+    with start_local_http_server(report.handler()) as (url, _):
+        monkeypatch.setenv("ETH_RPC_URL", url)
+        monkeypatch.setenv("IPFS_GATEWAY_URL", f"{url}/ipfs/{{cid}}")
+        monkeypatch.setenv("LIDO_CSM_ADDRESS", _CSM)
+        monkeypatch.delenv("LIDO_CSM_SENDER", raising=False)
+        monkeypatch.delenv("LIDO_CSM_OPERATOR_SCOPES", raising=False)
+        server = create_mcp_server("full")
+
+        base_args: dict[str, Any] = {
+            "node_operator_id": 0,
+            "module": _CSM,
+            "expected_chain_id": _CHAIN_ID,
+            "asset": "unsteth",
+            "amount": "0.1",
+        }
+        for valid_extra in ({}, {"claim_all": False}):
+            res = asyncio.run(
+                server.call_tool("prepare_claim_rewards_tx", {**base_args, **valid_extra})
+            )
+            data = (
+                res.model_dump(by_alias=True)["structuredContent"]
+                if hasattr(res, "model_dump")
+                else json.loads(res[0][0].text)
+            )
+            assert data["executable"] is True
+            assert data["ledger_verification"]["selector"] == Web3.to_hex(_selector(_CLAIM_UNSTETH))
+
+        for invalid_claim_all in ("false", None):
+            with pytest.raises(Exception, match="bool_type|valid boolean"):
+                asyncio.run(
+                    server.call_tool(
+                        "prepare_claim_rewards_tx",
+                        {**base_args, "claim_all": invalid_claim_all},
+                    )
+                )
+
+    # Part 2: Single-RPC transient BlockNotFound and transient reorg recover in 1 rebuild
+    for kwargs, expected_headers in (
+        ({"transient_null_block_once": True}, 3),
+        ({"transient_reorg_once": True}, 4),
+    ):
+        transient_report = _Report(20, shares=10**18, **kwargs)
+        clear_ipfs_cache()
+        clear_client_cache()
+        with start_local_http_server(transient_report.handler()) as (url, _):
+            monkeypatch.setenv("ETH_RPC_URL", url)
+            monkeypatch.setenv("IPFS_GATEWAY_URL", f"{url}/ipfs/{{cid}}")
+            monkeypatch.setenv("LIDO_CSM_ADDRESS", _CSM)
+            server = create_mcp_server("full")
+            res = asyncio.run(
+                server.call_tool(
+                    "prepare_claim_rewards_tx",
+                    {
+                        "node_operator_id": 0,
+                        "module": _CSM,
+                        "expected_chain_id": _CHAIN_ID,
+                        "asset": "unsteth",
+                        "amount": "0.1",
+                    },
+                )
+            )
+            data = (
+                res.model_dump(by_alias=True)["structuredContent"]
+                if hasattr(res, "model_dump")
+                else json.loads(res[0][0].text)
+            )
+            assert data["executable"] is True
+            assert transient_report.header_queries == expected_headers
+
+    # Part 3: Persistent reorg stops after max 1 retry (4 header queries total)
+    stuck_report = _Report(20, shares=10**18, always_reorg=True)
+    clear_ipfs_cache()
+    with start_local_http_server(stuck_report.handler()) as (url, _):
+        monkeypatch.setenv("IPFS_GATEWAY_URL", f"{url}/ipfs/{{cid}}")
+        client = CSMClient(rpc_urls=[url], csm_address=_CSM)
+        with pytest.raises(RuntimeError, match="Claim snapshot block changed"):
+            CSMOpsBuilder(client).prepare_claim_rewards_tx(0, amount="0.1", asset="unsteth")
+        assert stuck_report.header_queries == 4

@@ -24,6 +24,7 @@ PART1_TOOLS = {
     "scan_at_risk_operators",
     "get_unclaimed_rewards_proof",
     "diagnose_deposit_queue",
+    "get_operator_portfolio",
 }
 
 PART2_TOOLS = {

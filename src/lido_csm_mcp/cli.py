@@ -6,7 +6,7 @@ import argparse
 import json
 import sys
 import warnings
-from typing import Any
+from typing import Any, Literal, cast
 
 from ._runtime import configure_stderr_logging, resolve_mode
 from ._version import __version__
@@ -21,6 +21,7 @@ CLI_COMMANDS: tuple[str, ...] = (
     "at-risk",
     "rewards",
     "queue-diag",
+    "portfolio",
     "prep-topup",
     "prep-claim",
     "prep-handover",
@@ -123,6 +124,34 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Target address for --cli prep-handover --action propose|change.",
     )
+    parser.add_argument(
+        "--modules",
+        default=None,
+        help=(
+            "Comma-separated CSM module aliases or contract addresses for --cli portfolio "
+            "(e.g., '0x01,0x02'; mutually exclusive with --module)."
+        ),
+    )
+    parser.add_argument(
+        "--operators",
+        default=None,
+        help=(
+            "Comma-separated module:node_operator_id pairs for --cli portfolio "
+            "(e.g., '0x01:12,0x02:0'; mutually exclusive with positional address)."
+        ),
+    )
+    parser.add_argument(
+        "--no-rewards",
+        action="store_true",
+        help="Skip IPFS rewards Merkle proof fetches in --cli portfolio.",
+    )
+    parser.add_argument(
+        "--format",
+        dest="output_format",
+        choices=["json", "markdown", "text"],
+        default="json",
+        help="Output format for --cli portfolio ('json', 'markdown', or 'text'; default: json).",
+    )
     return parser
 
 
@@ -151,6 +180,32 @@ def _parse_int_param(raw: str, name: str) -> int:
         raise SystemExit(f"Error: parameter '{name}' must be an integer, got {raw!r}.") from exc
 
 
+def _parse_portfolio_operators(raw: str) -> list[dict[str, Any]]:
+    cleaned = raw.strip()
+    if not cleaned:
+        raise SystemExit("Error: --operators must contain at least one module:id entry.")
+    items: list[dict[str, Any]] = []
+    for token in cleaned.split(","):
+        part = token.strip()
+        if not part or ":" not in part:
+            raise SystemExit(
+                f"Error: invalid --operators entry {token!r}; expected 'module:node_operator_id'."
+            )
+        mod_part, id_part = part.rsplit(":", 1)
+        mod_clean = mod_part.strip()
+        if not mod_clean:
+            raise SystemExit(
+                f"Error: invalid --operators entry {token!r}; module must not be empty."
+            )
+        op_id = _parse_int_param(id_part, "node_operator_id")
+        if op_id < 0:
+            raise SystemExit(
+                f"Error: invalid --operators entry {token!r}; node_operator_id must be >= 0."
+            )
+        items.append({"module": mod_clean, "node_operator_id": op_id})
+    return items
+
+
 def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
     """Execute a single ``--cli`` command and return its JSON-serializable dict."""
     mode = resolve_mode(args.mode)
@@ -160,12 +215,76 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
             "(pass --mode full or set LIDO_CSM_MODE=full to enable)."
         )
 
+    params: list[str] = list(args.params or [])
+
+    if args.cli == "portfolio":
+        from .abi import ModuleNetworkError
+        from .portfolio import get_operator_portfolio
+
+        brief_fmt: Literal["markdown", "text", "none"] = (
+            "markdown"
+            if args.output_format == "json"
+            else cast(Literal["markdown", "text", "none"], args.output_format)
+        )
+        include_rewards = not args.no_rewards
+        max_scan = args.max_scan if args.max_scan is not None else 1000
+
+        if args.operators is not None:
+            if params:
+                raise SystemExit(
+                    "Error: --cli portfolio cannot combine --operators with a positional address."
+                )
+            if args.module is not None or args.modules is not None:
+                raise SystemExit(
+                    "Error: --cli portfolio cannot combine --operators with --module or --modules."
+                )
+            parsed_ops = _parse_portfolio_operators(args.operators)
+            try:
+                return get_operator_portfolio(
+                    operators=parsed_ops,
+                    max_scan=max_scan,
+                    include_rewards=include_rewards,
+                    brief_format=brief_fmt,
+                )
+            except ModuleNetworkError as exc:
+                return {
+                    "status": "MODULE_NETWORK_MISMATCH",
+                    "executable": False,
+                    "next_step": str(exc),
+                }
+
+        _reject_extra_params(params, 1, "portfolio")
+        address = _require_param(params, 0, "address", "portfolio")
+        if args.module is not None and args.modules is not None:
+            raise SystemExit("Error: --cli portfolio cannot combine --module and --modules.")
+        modules_arg: list[str] | None = None
+        if args.modules is not None:
+            modules_arg = [m.strip() for m in args.modules.split(",") if m.strip()]
+            if not modules_arg:
+                raise SystemExit("Error: --modules must contain at least one module.")
+        elif args.module is not None:
+            modules_arg = [args.module.strip()]
+
+        try:
+            return get_operator_portfolio(
+                address=address,
+                modules=modules_arg,
+                max_scan=max_scan,
+                include_rewards=include_rewards,
+                brief_format=brief_fmt,
+            )
+        except ModuleNetworkError as exc:
+            return {
+                "status": "MODULE_NETWORK_MISMATCH",
+                "executable": False,
+                "next_step": str(exc),
+            }
+
     from .security import parse_allowed_operator_ids
     from .server import get_client
 
     allowed_ids = parse_allowed_operator_ids(args.allowed_operators)
     client = get_client(args.module)
-    params: list[str] = list(args.params or [])
 
     if args.cli == "summary":
         _reject_extra_params(params, 0, "summary")
@@ -302,8 +421,27 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.claim_all and args.cli != "prep-claim":
         parser.error("--claim-all applies only to --cli prep-claim")
+    if (
+        args.modules is not None
+        or args.operators is not None
+        or args.no_rewards
+        or args.output_format != "json"
+    ) and args.cli != "portfolio":
+        parser.error(
+            "--modules, --operators, --no-rewards, and --format apply only to --cli portfolio"
+        )
     if args.cli:
         result = _run_cli(args)
+        if args.cli == "portfolio" and args.output_format in ("markdown", "text"):
+            brief = result.get("health_brief")
+            if isinstance(brief, str):
+                print(brief)
+                return
+            sys.stderr.write(
+                f"Error: {result.get('status', 'PORTFOLIO_ERROR')}: "
+                f"{result.get('next_step', 'Unable to render health brief.')}\n"
+            )
+            raise SystemExit(1)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         if args.cli in PART2_CLI_COMMANDS and result.get("executable") is False:
             raise SystemExit(1)

@@ -12,6 +12,7 @@ def assess_bond(
     locked_expired: bool | None,
     bond_debt_wei: int | None,
     claimable_shares: int,
+    bond_curve_id: int | None = None,
 ) -> dict[str, Any]:
     """Classify the bond margin independently of locks, debt and claimable shares."""
     next_steps = []
@@ -49,7 +50,7 @@ def assess_bond(
     if excess_or_deficit_wei > 0 or claimable_shares > 0:
         next_steps.append("Check the rewards report for the net amount after fee splits.")
 
-    return {
+    assessment: dict[str, Any] = {
         "status": status,
         "has_deficit": excess_or_deficit_wei < 0,
         "has_active_lock": active_lock,
@@ -58,20 +59,40 @@ def assess_bond(
         "summary": summary,
         "next_steps": next_steps,
     }
+    if bond_curve_id is not None:
+        assessment["bond_curve_id"] = bond_curve_id
+    return assessment
 
 
 def claim_permissions(addresses: dict[str, Any], custom: str | None) -> dict[str, Any]:
     """A missing optional read differs from a confirmed zero custom claimer."""
     callers = [addresses["reward"], addresses["manager"]]
-    if custom is not None and not is_zero_address(custom):
+    has_custom = custom is not None and not is_zero_address(custom)
+    if has_custom:
+        assert custom is not None
         callers.append(custom)
+        explanation = (
+            f"Manager, Rewards, and the configured custom rewards claimer ({custom}) "
+            "may initiate claims regardless of extended manager permissions. "
+            "Proceeds always go to Rewards."
+        )
+    elif custom is None:
+        explanation = (
+            "Manager and Rewards may initiate claims; custom rewards claimer status "
+            "could not be checked on-chain so eligible_callers may be incomplete. "
+            "Proceeds always go to Rewards."
+        )
+    else:
+        explanation = (
+            "Manager and Rewards may initiate claims (no custom rewards claimer is set). "
+            "Proceeds always go to Rewards."
+        )
     return {
         "recipient": addresses["reward"],
         "eligible_callers": list(dict.fromkeys(callers)),
-        "custom_rewards_claimer": custom if custom and not is_zero_address(custom) else None,
+        "custom_rewards_claimer": custom if has_custom else None,
         "custom_claimer_checked": custom is not None,
-        "explanation": "Manager and Rewards may both initiate claims regardless of extended "
-        "manager permissions. Proceeds go to Rewards.",
+        "explanation": explanation,
     }
 
 

@@ -14,7 +14,7 @@ Check deposit delays, bond health and rewards for Lido Community Staking Module 
 **Waiting for a deposit?** Use [uv](https://docs.astral.sh/uv/) to check the Mainnet `0x02` module. You can run this on a separate computer without connecting a wallet, validator client or AI service.
 
 ```bash
-uvx lido-csm-mcp@0.4.2 --mode read-only --cli queue-diag --module 0x02
+uvx lido-csm-mcp@0.5.0 --mode read-only --cli queue-diag --module 0x02
 ```
 
 Check `chain_id` and `block_number` first. The default RPC pool connects to Mainnet. If you set `ETH_RPC_URL`, the command uses that network. RPC providers can see the queries.
@@ -22,7 +22,7 @@ Check `chain_id` and `block_number` first. The default RPC pool connects to Main
 To include your bond and keys, replace `0` with your [CSM operator ID](docs/operator-faq.md#how-do-i-find-my-operator-id) in the selected module.
 
 ```bash
-uvx lido-csm-mcp@0.4.2 --mode read-only --cli queue-diag 0 --module 0x02
+uvx lido-csm-mcp@0.5.0 --mode read-only --cli queue-diag 0 --module 0x02
 ```
 
 ### Read the result
@@ -60,16 +60,17 @@ The examples use Mainnet `0x02` and public sample operator 0. Replace the ID and
 
 | Task | Command |
 | --- | --- |
-| Check bond, locks, debt and account roles | `lido-csm-mcp --cli operator 0 --module 0x02` |
+| Aggregate health, bond, locks & rewards across `0x01`/`0x02` | `lido-csm-mcp --cli portfolio PUBLIC_ADDRESS --format markdown` |
+| Check bond, curve ID, locks, debt and account roles | `lido-csm-mcp --cli operator 0 --module 0x02` |
 | Estimate the bond for three more keys | `lido-csm-mcp --cli bond 0 3 --module 0x02` |
 | Compare claimable bond, rewards and fee splits | `lido-csm-mcp --cli rewards 0 --module 0x02` |
 | Review module totals and queues | `lido-csm-mcp --cli summary --module 0x02` |
 
-These checks run on demand. For continuous exit monitoring, see the [operator FAQ](docs/operator-faq.md#will-i-be-notified-about-exit-requests).
+These checks run on demand as point-in-time read-only snapshots. For 24/7 exit monitoring and alerts (such as `lidofinance/sm-sentinel` or `RoundBeat`), see the [operator FAQ](docs/operator-faq.md#will-i-be-notified-about-exit-requests).
 
 ## MCP clients
 
-Start the stdio server with `lido-csm-mcp --mode read-only`. This registers seven inspection tools. Supply the module for operator-specific requests or configure `LIDO_CSM_ADDRESS`.
+Start the stdio server with `lido-csm-mcp --mode read-only`. This registers eight inspection tools (`11` tools total in `--mode full`). Supply the module for single-operator requests or configure `LIDO_CSM_ADDRESS`.
 
 See [client configuration](docs/mcp-clients.md) for Codex, Cursor and Claude Desktop, or use the [CLI and MCP reference](docs/reference.md) to compare commands and parameters.
 

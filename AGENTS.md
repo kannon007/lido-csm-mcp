@@ -8,6 +8,7 @@
 - `src/lido_csm_mcp/client.py` — Thread-safe `CSMClient` with on-chain contract auto-discovery, RPC failover, atomic Multicall3 diagnostics, adaptive chunk halving, and operator health classification.
 - `src/lido_csm_mcp/merkle.py` — Bounded HTTPS-only IPFS fetcher and OpenZeppelin `standard-v1` double-keccak Merkle proof verifier.
 - `src/lido_csm_mcp/ops_builder.py` — Part 2 `CSMOpsBuilder` for `eth_call`-simulated unsigned transactions, Safe Transaction Builder v1.0 JSON (with deterministic checksum), and `cast send --ledger` commands.
+- `src/lido_csm_mcp/portfolio.py` — Multi-module (`0x01`/`0x02`) read-only operator portfolio aggregator (`MAX_PORTFOLIO_OPERATORS = 20`), exact non-offsetting wei/shares accounting, partial-failure transparency, and zero-dependency Markdown/text health brief renderer.
 - `src/lido_csm_mcp/server.py` — MCP server factory, `--mode` gating, `stderr`-only logging setup, and bounded `CSMClient` cache.
 - `src/lido_csm_mcp/cli.py` & `__main__.py` — Console script (`lido-csm-mcp`) and `python -m lido_csm_mcp` entrypoint for stdio MCP and `--cli` one-shot JSON commands.
 - `tests/` — 100% zero-mock test suite: live Ethereum Mainnet (`0x01`/`0x02`) & Hoodi Testnet (`0x01`/`0x02`) read-only integration tests, real local TCP HTTP fault-injection servers, real subprocess CLI/MCP stdio E2E tests, and pure deterministic logic/crypto tests.

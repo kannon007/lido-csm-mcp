@@ -45,6 +45,9 @@ def test_all_operator_tools_require_scope_before_rpc(monkeypatch: pytest.MonkeyP
     count = 0
     for tool in asyncio.run(server.list_tools()):
         props = tool.model_dump(by_alias=True)["inputSchema"]["properties"]
+        if tool.name == "get_operator_portfolio":
+            assert "address" in props and "operators" in props and "modules" in props
+            continue
         assert "module-local" in props["module"]["description"]
         if "node_operator_id" not in props:
             continue
@@ -149,3 +152,71 @@ def test_denied_operator_is_a_structured_stop(monkeypatch: pytest.MonkeyPatch) -
     )
     assert data["status"] == "OPERATOR_SCOPE_DENIED"
     assert data["executable"] is False and data["unsigned_tx"] is None
+
+
+def test_portfolio_mcp_tool_rejects_cross_network_module_and_requires_module_on_custom_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+
+    from lido_csm_mcp.server import clear_client_cache
+    from tests.conftest import start_local_http_server
+
+    def _chain_handler(chain_id_int: int) -> type[http.server.BaseHTTPRequestHandler]:
+        class _H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                method = req["method"]
+                res = hex(chain_id_int) if method == "eth_chainId" else "0x10"
+                body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        return _H
+
+    monkeypatch.delenv("LIDO_CSM_ADDRESS", raising=False)
+    clear_client_cache()
+    server = create_mcp_server("read-only")
+
+    # Mainnet RPC + Hoodi 0x01 contract address -> MODULE_NETWORK_MISMATCH
+    with start_local_http_server(_chain_handler(1)) as (mainnet_url, _):
+        monkeypatch.setenv("ETH_RPC_URL", mainnet_url)
+        clear_client_cache()
+        result = asyncio.run(
+            server.call_tool(
+                "get_operator_portfolio",
+                {"operators": [{"module": HOODI_CSM_0X01, "node_operator_id": 0}]},
+            )
+        )
+        data = (
+            result.model_dump(by_alias=True)["structuredContent"]
+            if hasattr(result, "model_dump")
+            else json.loads(result[0][0].text)
+        )
+        assert data["status"] == "MODULE_NETWORK_MISMATCH"
+        assert data["executable"] is False
+
+    # Custom chain 31337 without modules or LIDO_CSM_ADDRESS -> fail-closed MODULE_REQUIRED
+    with start_local_http_server(_chain_handler(31337)) as (custom_url, _):
+        monkeypatch.setenv("ETH_RPC_URL", custom_url)
+        clear_client_cache()
+        result = asyncio.run(
+            server.call_tool(
+                "get_operator_portfolio",
+                {"address": "0x1111111111111111111111111111111111111111"},
+            )
+        )
+        data = (
+            result.model_dump(by_alias=True)["structuredContent"]
+            if hasattr(result, "model_dump")
+            else json.loads(result[0][0].text)
+        )
+        assert data["status"] == "MODULE_REQUIRED"
+        assert data["executable"] is False
+        assert data["chain_id"] == 31337

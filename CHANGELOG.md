@@ -4,6 +4,26 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Each
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-21
+
+### Added
+
+- **`portfolio` / `get_operator_portfolio`** (8th read-only tool): aggregates read-only health, keys, bond, locked bond (ETH wei), bond debt, and dual-unit claimable rewards (shares/wstETH + ETH/stETH wei) across CSM modules (`0x01` and `0x02` by default on Mainnet/Hoodi) by public address or explicit `module:id` list (hard cap: 20 operators).
+- Zero-dependency 5-section health brief renderer (`--format json|markdown|text`, `--no-rewards`, MCP `brief_format`), surfacing `INCOMPLETE SNAPSHOT` banners, non-offsetting shortfall accounting, `failed_reads`, and on-demand snapshot boundaries.
+- Surfaced `bond_curve_id` at the top level of `get_node_operator_health` and inside `bond_assessment` (zero additional RPC calls, retaining `bond.curve_id` for backward compatibility).
+
+### Changed
+
+- `claim_permissions.explanation` now dynamically reflects all three on-chain states for `custom_rewards_claimer` (configured non-zero address, confirmed unset, or unavailable check) while always clarifying that proceeds go to Rewards.
+- `prepare_claim_rewards_tx` keeps strict JSON boolean validation on `claim_all` (`StrictBool = False`) and clarifies its schema description so clients omit `claim_all` when passing an explicit `amount`.
+- Updated monitoring recommendations in `docs/operator-faq.md` to reference official [`lidofinance/sm-sentinel`](https://github.com/lidofinance/sm-sentinel) (replacing archived `skhomuti/csm-sentinel`) and `RoundBeat` for 24/7 alerting.
+- Documented pre-flight Mainnet/Hoodi empirical probe findings for `CSStrikes` and `CSExitPenalties` in `docs/architecture.md` and `docs/operator-faq.md`; both tracks were intentionally deferred (`NO-GO`) due to public IPFS gateway latency/429s and 100-key public RPC latencies exceeding hard thresholds.
+
+### Fixed
+
+- Single-RPC claim preparation now performs at most one clean full-block snapshot rebuild on transient block drift or reorg (`BlockNotFound`, unavailable block state, or mid-preparation block hash change) while preserving single-block consistency.
+- `get_unclaimed_rewards_proof` now includes exact integer `unclaimed_rewards_wei` and `claimable_bond_wei` alongside existing fields.
+
 ## [0.4.2] - 2026-12-17
 
 ### Added
@@ -60,7 +80,8 @@ See the [0.4.0 security notes](docs/v0.4.0-security-hardening.md).
 
 - Published the CLI and MCP server for the `0x01` and `0x02` CSM modules.
 
-[Unreleased]: https://github.com/kannon007/lido-csm-mcp/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/kannon007/lido-csm-mcp/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/kannon007/lido-csm-mcp/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/kannon007/lido-csm-mcp/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/kannon007/lido-csm-mcp/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/kannon007/lido-csm-mcp/compare/v0.3.1...v0.4.0

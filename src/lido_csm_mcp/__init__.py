@@ -11,6 +11,11 @@ if TYPE_CHECKING:
     from .merkle import extract_oz_merkle_proof, fetch_merkle_tree_json
     from .operator_diagnostics import classify_operator_health
     from .ops_builder import CSMOpsBuilder, build_cast_ledger_command, build_safe_tx_batch
+    from .portfolio import (
+        PortfolioOperatorRef,
+        get_operator_portfolio,
+        render_portfolio_brief,
+    )
     from .queue_diagnosis import classify_deposit_queue_diagnosis
     from .security import (
         PINNED_LIDO_LOCATORS,
@@ -37,6 +42,9 @@ __all__ = [
     "fetch_merkle_tree_json",
     "build_safe_tx_batch",
     "build_cast_ledger_command",
+    "PortfolioOperatorRef",
+    "get_operator_portfolio",
+    "render_portfolio_brief",
     "PINNED_LIDO_LOCATORS",
     "resolve_pinned_lido_locator",
     "format_address_groups",
@@ -53,6 +61,7 @@ _EXPORTS = {
     "queue_diagnosis": ("classify_deposit_queue_diagnosis",),
     "merkle": ("extract_oz_merkle_proof", "fetch_merkle_tree_json"),
     "ops_builder": ("CSMOpsBuilder", "build_cast_ledger_command", "build_safe_tx_batch"),
+    "portfolio": ("PortfolioOperatorRef", "get_operator_portfolio", "render_portfolio_brief"),
     "security": (
         "PINNED_LIDO_LOCATORS",
         "format_address_groups",

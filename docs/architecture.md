@@ -8,10 +8,11 @@ For commands and example output, see the [operator FAQ](operator-faq.md). For th
 
 ## Request flow
 
-1. [`cli.py`](../src/lido_csm_mcp/cli.py) parses a one-shot command or starts the [MCP server](../src/lido_csm_mcp/server.py). The CLI prints JSON. The server reserves stdout for JSON-RPC and sends diagnostics to stderr.
-2. [`_runtime.py`](../src/lido_csm_mcp/_runtime.py) resolves the mode. Read-only mode exposes seven inspection tools and rejects CLI transaction commands before initializing a client. Full mode adds three MCP builders.
+1. [`cli.py`](../src/lido_csm_mcp/cli.py) parses a one-shot command or starts the [MCP server](../src/lido_csm_mcp/server.py). The CLI prints JSON (or a rendered Markdown/text brief for `--cli portfolio --format markdown|text`). The server reserves stdout for JSON-RPC and sends diagnostics to stderr.
+2. [`_runtime.py`](../src/lido_csm_mcp/_runtime.py) resolves the mode. Read-only mode exposes eight inspection tools and rejects CLI transaction commands before initializing a client. Full mode adds three MCP builders (11 tools total).
 3. [`client.py`](../src/lido_csm_mcp/client.py) resolves the network and module, reads contracts and decodes results using [`abi.py`](../src/lido_csm_mcp/abi.py). The server caches up to 16 clients by module reference and RPC configuration.
-4. Read-only requests return observations and explanations. Transaction requests pass through [`ops_builder.py`](../src/lido_csm_mcp/ops_builder.py), which checks scope, verifies targets and simulates the proposed call before returning transaction data.
+4. [`portfolio.py`](../src/lido_csm_mcp/portfolio.py) aggregates read-only health, keys, bond, locked bond (ETH wei), bond debt, and dual-unit claimable rewards across modules (`0x01`/`0x02`) up to a hard cap of 20 operators, enforcing same-chain isolation, non-offsetting shortfall accounting, partial-failure transparency, and a zero-dependency 5-section health brief.
+5. Read-only requests return observations and explanations. Transaction requests pass through [`ops_builder.py`](../src/lido_csm_mcp/ops_builder.py), which checks scope, verifies targets and simulates the proposed call before returning transaction data.
 
 <a name="0x01-vs-0x02-csm-v3-contract-auto-discovery"></a>
 
@@ -38,7 +39,7 @@ Before preparing a transaction, the client checks that the module is registered 
 Two modules interpret decoded observations without further network calls.
 
 - [`queue_diagnosis.py`](../src/lido_csm_mcp/queue_diagnosis.py) separates protocol, module and operator constraints. The optional operator check uses the queue snapshot’s block number. Initial deposit eligibility and top-up capacity are independent. Neither predicts validator activation.
-- [`operator_diagnostics.py`](../src/lido_csm_mcp/operator_diagnostics.py) derives health alerts, bond status, ownership and claim permissions. The claim builder uses the same eligible callers. Ownership and the right to initiate a claim are separate checks.
+- [`operator_diagnostics.py`](../src/lido_csm_mcp/operator_diagnostics.py) derives health alerts, bond status (including `bond_curve_id`), ownership and 3-state claim permissions (`claim_permissions.explanation` distinguishes a configured `custom_rewards_claimer`, a confirmed zero address, and an unavailable check while noting that proceeds always go to Rewards). The claim builder uses the same eligible callers. Ownership and the right to initiate a claim are separate checks.
 
 An unavailable lock or debt check can produce `null` in `bond_assessment`. Prefer those fields to the older boolean and numeric fields, which retain compatibility defaults. If `custom_claimer_checked` is false, the list of known callers may be incomplete.
 
@@ -69,8 +70,28 @@ Each attempt uses one RPC connection and one numbered block.
 1. Record the block hash. Resolve the staking router and module, then read `ACCOUNTING()`, `STETH()` and `FEE_DISTRIBUTOR()` at that block. The claim path bypasses cached discovery addresses.
 2. Read the rewards root and CID. [`merkle.py`](../src/lido_csm_mcp/merkle.py) validates the downloaded tree against the root before caching it. The eight-entry cache uses the CID and expected root as its key.
 3. Calculate claimable shares and fee splits. A preview stops before transaction encoding. For a requested claim, verify the caller and simulate with `eth_call` at the same block.
-4. Recheck the block hash. On a retryable failure, a new attempt starts from target verification with a fresh snapshot. No individual claim read falls back to `latest`.
+4. Recheck the block hash. On a retryable failure, a new attempt starts from target verification with a fresh snapshot. In single-RPC configurations, transient block drift or reorg errors (`BlockNotFound`, unavailable historical state, or a mid-preparation block hash change) allow at most one same-endpoint full-block rebuild from a fresh `block_number`. No individual claim read falls back to `latest`.
 
 An explicit full claim encodes `UINT256_MAX`, allowing the contract to calculate the available amount at execution, including excess bond. A capped claim specifies an upper bound in the selected asset’s units. A bond-only claim can omit the rewards proof. See [claim intent and units](signing-workflow.md#transaction-intent-in-042) for details.
 
 A successful simulation describes the state at the observed block. A later block can have a different rewards report, balance or caller configuration.
+
+## Pre-flight empirical probe results for `CSStrikes` and `CSExitPenalties` (v0.5.0)
+
+Before implementing `0.5.0`, live read-only probes were executed against all four CSM v3 deployments (Ethereum Mainnet `0x01`/`0x02` at blocks `26675971`/`26675974` and Hoodi `0x01`/`0x02` at blocks `4255051`/`4255055`) to evaluate runtime integration of `CSStrikes` (Track A) and per-key `CSExitPenalties` scanning (Track B) inside `get_node_operator_health`.
+
+### 4-target contract & ABI findings
+
+| Target | Block | `EXIT_PENALTIES()` | `EXIT_PENALTIES.STRIKES()` | `CSModule.STRIKES()` | `STRIKES.treeCid()` | `getExitPenaltyInfo` |
+| --- | ---: | --- | --- | --- | --- | --- |
+| Mainnet `0x01` | `26675971` | `0x06cd...4193` (2087 B) | `0xaa32...637f` (2087 B) | Reverts (`0x`) | `QmSQ6k...xrYh` (252,833 B, 885 leaves) | 192 B (6 words / 3 `MarkedUint248`) |
+| Mainnet `0x02` | `26675974` | `0xa960...10A5` (1777 B) | `0x89bd...df65` (1777 B) | Reverts (`0x`) | Empty (`""`, root `0x00...00`) | 192 B (6 words / 3 `MarkedUint248`) |
+| Hoodi `0x01` | `4255051` | `0xD259...6800` (2071 B) | `0x8fba...693c` (2071 B) | Reverts (`0x`) | `QmSNpK...u7c1` (265,823 B, 930 leaves) | 192 B (non-zero sample: `0.172`/`0.258` ETH strikes + wei fee) |
+| Hoodi `0x02` | `4255055` | `0x3A2a...2801` (1777 B) | `0x543f...4aa6` (1777 B) | Reverts (`0x`) | `Qmcyye...hkQ4` (7,651 B, 27 leaves) | 192 B (6 words / 3 `MarkedUint248`) |
+
+### Go / No-Go decisions (both tracks deferred as `NO-GO` in v0.5.0)
+
+- **Track A (`CSStrikes`) — `NO-GO`**: All three non-empty trees use `standard-v1` with `leafEncoding = ["uint256", "bytes", "uint256[]"]`, verify locally in `2.8–191.6 ms`, and stay well under the 20 MiB cap (`<= 265.8 KiB`). However, two of the three default IPFS gateways (`w3s.link`, `ipfs.io`) returned HTTP `429 Too Many Requests`, and the only succeeding gateway (`gateway.pinata.cloud`) took `5.97–7.76 s` across every cold and warm trial (exceeding the `5.0 s` hard cutoff), while Mainnet `0x02` currently publishes an empty tree.
+- **Track B (`CSExitPenalties`) — `NO-GO`**: `CSExitPenalties` exposes no per-operator aggregate view method; inspecting up to 100 deposited keys requires `getSigningKeys(opId, 0, 100)` followed by a 100-call Multicall3 of `getExitPenaltyInfo(uint256,bytes)`. Across 13 live 100-key trials on all three default Mainnet RPCs (`publicnode.com`, `drpc.org`, `tenderly.co`) and Hoodi (`publicnode.com`), zero subcalls failed, but every trial exceeded the `2.0 s` Go threshold (`2.18–4.83 s`), with p95 latencies of `4.83 s` on default Mainnet RPC and `3.32 s` on Hoodi (both exceeding the `3.0 s` hard cutoff).
+
+`get_csm_module_summary` retains `contracts.exit_penalties` for contract discovery, while `get_node_operator_health` stays fast and deterministic without incurring multi-second IPFS/per-key latency penalties. Operators needing continuous strike or exit-penalty monitoring should use [`lidofinance/sm-sentinel`](https://github.com/lidofinance/sm-sentinel) or the official Lido CSM widget.

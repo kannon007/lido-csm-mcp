@@ -13,7 +13,7 @@ from typing import Any, TypeVar, cast
 
 from eth_abi import decode as abi_decode
 from web3 import Web3
-from web3.exceptions import ContractLogicError, Web3RPCError, Web3ValueError
+from web3.exceptions import BlockNotFound, ContractLogicError, Web3RPCError, Web3ValueError
 
 from lido_csm_mcp.abi import (
     ACCOUNTING_ABI,
@@ -152,8 +152,19 @@ def _decode_optional_bond_info(
 
 def _is_block_state_unavailable(exc: Exception) -> bool:
     """Return True if *exc* indicates a lagging/pruned RPC does not have the requested block."""
+    if isinstance(exc, BlockNotFound):
+        return True
     msg = str(exc).lower()
     return any(phrase in msg for phrase in _BLOCK_UNAVAILABLE_PHRASES)
+
+
+def _is_transient_snapshot_error(exc: Exception) -> bool:
+    """Return True for transient single-RPC block drift or reorg errors during claim prep."""
+    if _is_non_retryable(exc):
+        return False
+    if isinstance(exc, BlockNotFound) or _is_block_state_unavailable(exc):
+        return True
+    return "claim snapshot block changed" in str(exc).lower()
 
 
 def _call_pinned_or_latest(
@@ -704,7 +715,7 @@ class CSMClient:
     def _with_claim_snapshot(self, prepare: Callable[[_ClaimSnapshot], _T]) -> _T:
         """Read one claim end to end on one RPC. Failover restarts from target verification."""
 
-        def _prepare(w3: Web3, _rpc: str, chain_id: int) -> _T:
+        def _run_once(w3: Web3, chain_id: int) -> _T:
             block_number = int(w3.eth.block_number)
             block_hash = Web3.to_hex(w3.eth.get_block(block_number)["hash"])
             target = self._verify_targets_at(w3, chain_id, block_number, require_accounting=True)
@@ -733,6 +744,23 @@ class CSMClient:
                     "Claim snapshot block changed during preparation; retry request."
                 )
             return result
+
+        def _prepare(w3: Web3, rpc: str, chain_id: int) -> _T:
+            max_attempts = 2 if len(self._rpc_urls) == 1 else 1
+            for attempt in range(max_attempts):
+                try:
+                    return _run_once(w3, chain_id)
+                except Exception as exc:
+                    if attempt + 1 < max_attempts and _is_transient_snapshot_error(exc):
+                        logger.warning(
+                            "Transient claim snapshot drift on single RPC %s (%s); "
+                            "rebuilding snapshot once from fresh block.",
+                            redact_url(rpc),
+                            sanitize_external_text(exc),
+                        )
+                        continue
+                    raise
+            raise RuntimeError("Claim snapshot preparation failed unexpectedly.")
 
         return self._call_w3_with_failover(_prepare)
 
@@ -1153,6 +1181,7 @@ class CSMClient:
                 "chain_id": self._get_chain_id(w3),
                 "node_operator_id": op_id,
                 "block_number": block_number,
+                "bond_curve_id": curve_id,
                 "health": health,
                 "keys": {
                     "total_added": no_data["total_added_keys"],
@@ -1183,6 +1212,7 @@ class CSMClient:
                     locked_expired=locked_expired,
                     bond_debt_wei=bond_debt_wei,
                     claimable_shares=claimable_bond_shares,
+                    bond_curve_id=curve_id,
                 ),
                 "bond": {
                     "curve_id": curve_id,
@@ -1269,6 +1299,8 @@ class CSMClient:
         address: str,
         max_scan: int = 700,
         start_id: int = 0,
+        *,
+        block_identifier: int | None = None,
     ) -> dict[str, Any]:
         """Scan node operators via Multicall3 to find all IDs linked to *address*."""
         if not isinstance(address, str) or not Web3.is_address(address):
@@ -1279,7 +1311,9 @@ class CSMClient:
 
         def _fetch(w3: Web3, contracts: dict[str, Any]) -> dict[str, Any]:
             csm = contracts["csm"]
-            block_number = int(w3.eth.block_number)
+            block_number = (
+                block_identifier if block_identifier is not None else int(w3.eth.block_number)
+            )
             total_ops = int(
                 csm.functions.getNodeOperatorsCount().call(block_identifier=block_number)
             )
@@ -1334,6 +1368,7 @@ class CSMClient:
             return {
                 "module": self._module_id(),
                 "chain_id": self._get_chain_id(w3),
+                "block_number": block_number,
                 "address": target_addr,
                 "start_id": start,
                 "scanned_operators": len(op_ids),
@@ -1740,8 +1775,10 @@ class CSMClient:
             "found_in_tree": found_in_tree,
             "cumulative_fee_shares": str(cum_shares),
             "unclaimed_rewards_shares": str(unclaimed_shares),
+            "unclaimed_rewards_wei": str(unclaimed_wei),
             "unclaimed_rewards_eth": wei_to_eth(unclaimed_wei),
             "claimable_bond_shares": str(claimable_bond_shares),
+            "claimable_bond_wei": str(claimable_bond_wei),
             "claimable_bond_eth": wei_to_eth(claimable_bond_wei),
             "has_fee_splits": has_splits,
             "pending_shares_to_split": str(pending_shares_to_split),

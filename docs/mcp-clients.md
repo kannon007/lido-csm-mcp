@@ -10,21 +10,21 @@ If you only need one report, use the [operator CLI](operator-faq.md) directly.
 2. Check the package version in a terminal.
 
    ```bash
-   uvx lido-csm-mcp@0.4.2 --version
+   uvx lido-csm-mcp@0.5.0 --version
    ```
 
 3. Choose your client and add its configuration. Restart the server after changing any settings.
 
 [OpenAI Codex CLI](#openai-codex-cli) · [Claude Desktop](#claude-desktop) · [Cursor](#cursor) · [MCP Inspector](#mcp-inspector-interactive-local-testing)
 
-The examples use Ethereum Mainnet (`1`) and module `0x02`. For another network, see [Choose a module](#choosing-a-module-in-042). If you already installed the package, use `lido-csm-mcp` as the command and remove `lido-csm-mcp@0.4.2` from the arguments.
+The examples use Ethereum Mainnet (`1`) and module `0x02`. For another network, see [Choose a module](#choosing-a-module-in-042). If you already installed the package, use `lido-csm-mcp` as the command and remove `lido-csm-mcp@0.5.0` from the arguments.
 
 ## Choosing a mode
 
 | Mode | Tools available |
 | --- | --- |
-| `read-only` (default) | Seven inspection tools. The server omits all transaction builders. |
-| `full` | The same seven tools plus three builders for unsigned bond top-ups, claims, and address handovers. |
+| `read-only` (default) | Eight inspection tools (including `get_operator_portfolio`). The server omits all transaction builders. |
+| `full` | The same eight tools plus three builders (11 total) for unsigned bond top-ups, claims, and address handovers. |
 
 Neither mode signs or broadcasts transactions. Never put a private key or recovery phrase in a prompt, configuration file, or environment variable. To prepare a transaction, [limit the builder to your operator](#limit-transaction-preparation-to-one-operator) first.
 
@@ -35,7 +35,7 @@ Add the following entry to [`~/.codex/config.toml`](https://developers.openai.co
 ```toml
 [mcp_servers.lido_csm]
 command = "uvx"
-args = ["lido-csm-mcp@0.4.2", "--mode", "read-only"]
+args = ["lido-csm-mcp@0.5.0", "--mode", "read-only"]
 
 [mcp_servers.lido_csm.env]
 ETH_RPC_URL = "https://ethereum-rpc.publicnode.com"
@@ -55,7 +55,7 @@ Add the `lido-csm` entry to `claude_desktop_config.json`. If you already have an
   "mcpServers": {
     "lido-csm": {
       "command": "uvx",
-      "args": ["lido-csm-mcp@0.4.2", "--mode", "read-only"],
+      "args": ["lido-csm-mcp@0.5.0", "--mode", "read-only"],
       "env": {
         "ETH_RPC_URL": "https://ethereum-rpc.publicnode.com",
         "LIDO_CSM_ADDRESS": "0x02"
@@ -74,10 +74,10 @@ Use the [same JSON configuration](#read-only-checks-default) in `.cursor/mcp.jso
 If you have Node.js and `npx`, launch the [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector) with the read-only server.
 
 ```bash
-npx @modelcontextprotocol/inspector uvx lido-csm-mcp@0.4.2 --mode read-only
+npx @modelcontextprotocol/inspector uvx lido-csm-mcp@0.5.0 --mode read-only
 ```
 
-Connect using stdio, list the tools, and confirm that seven inspection tools are registered. Call `get_csm_module_summary` with `{"module":"0x02"}`. Check the returned `chain_id` and `block_number`.
+Connect using stdio, list the tools, and confirm that eight inspection tools are registered. Call `get_csm_module_summary` with `{"module":"0x02"}`. Check the returned `chain_id` and `block_number`.
 
 ## Choosing a module in 0.4.2
 
@@ -108,7 +108,7 @@ Replace the read-only entry with this configuration.
 ```toml
 [mcp_servers.lido_csm]
 command = "uvx"
-args = ["lido-csm-mcp@0.4.2", "--mode", "full"]
+args = ["lido-csm-mcp@0.5.0", "--mode", "full"]
 
 [mcp_servers.lido_csm.env]
 ETH_RPC_URL = "https://ethereum-rpc.publicnode.com"
@@ -124,7 +124,7 @@ LIDO_CSM_SENDER = "PUBLIC_SENDER_ADDRESS"
   "mcpServers": {
     "lido-csm": {
       "command": "uvx",
-      "args": ["lido-csm-mcp@0.4.2", "--mode", "full"],
+      "args": ["lido-csm-mcp@0.5.0", "--mode", "full"],
       "env": {
         "ETH_RPC_URL": "https://ethereum-rpc.publicnode.com",
         "LIDO_CSM_ADDRESS": "0x02",
@@ -175,6 +175,7 @@ These examples use public operator ID `0`. Substitute your own ID and module tog
 - “On Mainnet, check operator 0 in 0x02. Is there anything I can fix while my keys wait for a deposit? Show the block and separate operator constraints from module and protocol conditions.”
 - “Check operator 0 in Mainnet 0x02. Show my current and required bond, any locks or debt, and the extra bond needed for three more keys.”
 - “For Mainnet 0x02 operator 0, compare the owner, eligible reward callers, and payout recipient. Flag any pending changes or incomplete checks.”
+- “Build a read-only portfolio health brief across Mainnet 0x01 and 0x02 for my public address `0x...` (or explicit operators `0x01:0` and `0x02:0`). Show non-offsetting bond shortfall, locked bond, and claimable rewards in both stETH and wstETH.”
 
 ### Unsigned transaction preparation (full mode only)
 

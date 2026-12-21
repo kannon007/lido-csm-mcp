@@ -37,6 +37,7 @@ def _check_operator_report(report: dict[str, Any]) -> None:
     assert roles["pending_rewards_change"] == (addresses["proposed_reward"] != ZERO_ADDRESS)
     bond = report["bond"]
     assessment = report["bond_assessment"]
+    assert report["bond_curve_id"] == bond["curve_id"] == assessment["bond_curve_id"]
     assert assessment["has_deficit"] == (int(bond["current_wei"]) < int(bond["required_wei"]))
     assert assessment["has_claimable_bond"] == (int(bond["claimable_shares"]) > 0)
     if assessment["has_bond_debt"] is not None:

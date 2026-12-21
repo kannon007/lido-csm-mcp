@@ -1,13 +1,13 @@
 # CSM operator FAQ
 
-Use these read-only checks to investigate delayed deposits, review your bond, and verify who can claim rewards. The examples use [uv](https://docs.astral.sh/uv/guides/tools/) and pin [lido-csm-mcp 0.4.2](https://pypi.org/project/lido-csm-mcp/0.4.2/).
+Use these read-only checks to investigate delayed deposits, review your bond, and verify who can claim rewards. The examples use [uv](https://docs.astral.sh/uv/guides/tools/) and pin [lido-csm-mcp 0.5.0](https://pypi.org/project/lido-csm-mcp/0.5.0/).
 
 ## Do I need a wallet or an AI client?
 
 No. To check the entire `0x02` module, run this command in a terminal.
 
 ```bash
-uvx lido-csm-mcp@0.4.2 --mode read-only --cli queue-diag --module 0x02
+uvx lido-csm-mcp@0.5.0 --mode read-only --cli queue-diag --module 0x02
 ```
 
 Check `chain_id` and `block_number` before reading the result. The default RPC pool connects to Ethereum Mainnet (`1`). If you set `ETH_RPC_URL`, your endpoint selects the network. See [Check Hoodi](#how-do-i-check-hoodi) for a testnet example.
@@ -19,7 +19,7 @@ The RPC provider can see your queries. You can run these commands on a separate 
 Replace `PUBLIC_ADDRESS` with your public Manager or Rewards address. Use the module where you registered.
 
 ```bash
-uvx lido-csm-mcp@0.4.2 --mode read-only --cli find PUBLIC_ADDRESS --module 0x02
+uvx lido-csm-mcp@0.5.0 --mode read-only --cli find PUBLIC_ADDRESS --module 0x02
 ```
 
 1. Check `matches[].node_operator_id` and `matches[].roles`. A proposed address can also match.
@@ -28,12 +28,26 @@ uvx lido-csm-mcp@0.4.2 --mode read-only --cli find PUBLIC_ADDRESS --module 0x02
 
 The remaining examples use **operator ID 0**. Replace it with your ID on the same network and module. A beacon chain validator index identifies an individual validator.
 
+## How do I check all my operators across `0x01` and `0x02` at once?
+
+Use the `portfolio` command with your public Manager or Rewards address, or pass explicit `module:id` pairs (up to 20 operators):
+
+```bash
+uvx lido-csm-mcp@0.5.0 --mode read-only --cli portfolio PUBLIC_ADDRESS --format markdown
+uvx lido-csm-mcp@0.5.0 --mode read-only --cli portfolio --operators 0x01:0,0x02:0 --no-rewards
+```
+
+- On Mainnet and Hoodi, omitting `--modules` scans both `0x01` and `0x02`.
+- Shortfalls are summed independently of excess bond on other operators (excess on one operator cannot cover a deficit on another).
+- Locked bond totals are reported in ETH wei (not stETH shares), while claimable rewards report stETH shares/wstETH and ETH/stETH wei side by side.
+- Address discovery matches Manager, Rewards, and proposed addresses only (it does not find operators where the address is solely a `custom_rewards_claimer`). Check `partial_failure`, `totals_complete`, `truncated`, and `discovery.has_more` before relying on totals.
+
 ## Why am I waiting for a deposit or a top-up?
 
 Include your operator ID to check whether your bond or keys need attention.
 
 ```bash
-uvx lido-csm-mcp@0.4.2 --mode read-only --cli queue-diag 0 --module 0x02
+uvx lido-csm-mcp@0.5.0 --mode read-only --cli queue-diag 0 --module 0x02
 ```
 
 Start with `diagnosis.summary` and `diagnosis.next_steps`. If several conditions apply, use `diagnosis.constraints` to identify where to look.
@@ -68,9 +82,10 @@ The operator bond, Lido's initial 32 ETH deposit, Ethereum activation, and subse
 Check your current balance and requirement first.
 
 ```bash
-uvx lido-csm-mcp@0.4.2 --mode read-only --cli operator 0 --module 0x02
+uvx lido-csm-mcp@0.5.0 --mode read-only --cli operator 0 --module 0x02
 ```
 
+- **Curve ID.** Inspect `bond_curve_id` (also mirrored in `bond_assessment.bond_curve_id` and `bond.curve_id`) to see your active on-chain bond curve ID without extra RPC calls.
 - **Shortfall.** A negative `bond.excess_or_deficit_wei` means your bond falls below the current requirement.
 - **Locks.** Check `bond_assessment.has_active_lock` and `bond.locked_until`. An expired lock can still appear in `bond.locked_wei`.
 - **Debt.** Check `bond_assessment.has_bond_debt` and `bond.bond_debt_wei`.
@@ -80,7 +95,7 @@ A `null` assessment means the check was inconclusive. If `bond.lock_expiry_avail
 To estimate the additional bond for **three more keys**, run the following command and read `required_additional_bond_wei`.
 
 ```bash
-uvx lido-csm-mcp@0.4.2 --mode read-only --cli bond 0 3 --module 0x02
+uvx lido-csm-mcp@0.5.0 --mode read-only --cli bond 0 3 --module 0x02
 ```
 
 ## Why can my excess bond and claimable amount differ?
@@ -88,7 +103,7 @@ uvx lido-csm-mcp@0.4.2 --mode read-only --cli bond 0 3 --module 0x02
 Excess bond is the difference between your current and required bond. Claimable funds can also reflect unclaimed rewards, a bond shortfall, and fee splits.
 
 ```bash
-uvx lido-csm-mcp@0.4.2 --mode read-only --cli rewards 0 --module 0x02
+uvx lido-csm-mcp@0.5.0 --mode read-only --cli rewards 0 --module 0x02
 ```
 
 Compare `claimable_bond_eth`, `unclaimed_rewards_eth`, and `total_claimable_eth`. Check `bond_deficit_absorbed`, `fee_split_out_shares`, and `warnings` for deductions or incomplete data. Separate queries can observe different blocks.
@@ -107,9 +122,12 @@ Check `account_roles.owner_role` and `account_roles.owner_address` in the operat
 
 Compare the current owner with the address used in your application. The report cannot confirm approval, inclusion in an eligibility list, or a bond release. See [operator roles](https://docs.lido.fi/run-on-lido/csm/lido-csm-widget/operator-roles) and [Lido's ICS and IDVTC instructions](https://docs.lido.fi/run-on-lido/csm/lido-csm-widget/applying-for-ics-and-idvtc).
 
-## Will I be notified about exit requests?
+## Will I be notified about exit requests, strikes, or exit penalties?
 
-No. The CLI runs on demand. A healthy operator report cannot rule out a pending exit request. See Lido's [exit event monitoring guide](https://docs.lido.fi/run-on-lido/csm/alerts-and-monitoring/expert-custom-alerts) and [penalty rules](https://docs.lido.fi/run-on-lido/csm/penalties).
+No. `lido-csm-mcp` is strictly an **on-demand, read-only point-in-time snapshot diagnostic tool**, not a 24/7 alerting daemon. A healthy operator snapshot cannot rule out a newly submitted exit request, validator strikes, or per-key exit penalties.
+
+- **24/7 continuous alerting:** Use Lido's official [**`lidofinance/sm-sentinel`**](https://github.com/lidofinance/sm-sentinel) (the maintained successor to the archived `skhomuti/csm-sentinel`) or **RoundBeat**, alongside Lido's [exit event monitoring guide](https://docs.lido.fi/run-on-lido/csm/alerts-and-monitoring/expert-custom-alerts) and [penalty rules](https://docs.lido.fi/run-on-lido/csm/penalties).
+- **Why `operator` does not query `CSStrikes` IPFS or per-key `CSExitPenalties` in 0.5.0:** Live Mainnet/Hoodi probes showed public IPFS gateways returning HTTP `429` or `5.97–7.76 s` download times for `CSStrikes` trees (with Mainnet `0x02` currently empty) and `2.18–4.83 s` (p95 `4.83 s` on default Mainnet RPC) for 100-key `CSExitPenalties` Multicall3 scans. See [Architecture](architecture.md#pre-flight-empirical-probe-results-for-csstrikes-and-csexitpenalties-v050) for full measurements; `summary` still reports `contracts.exit_penalties`, and you can review active strikes or per-key penalties in the official CSM widget or via `sm-sentinel`.
 
 ## How do I check Hoodi?
 
@@ -117,7 +135,7 @@ Set a Hoodi execution RPC for this command. In Bash or Zsh, run the following.
 
 ```bash
 ETH_RPC_URL=https://ethereum-hoodi-rpc.publicnode.com \
-  uvx lido-csm-mcp@0.4.2 --mode read-only --cli queue-diag --module 0x02
+  uvx lido-csm-mcp@0.5.0 --mode read-only --cli queue-diag --module 0x02
 ```
 
 Verify that `chain_id` is **560048**. In 0.4.2, both aliases resolve on the connected network. Older versions such as 0.4.1 resolve the aliases to Mainnet addresses.

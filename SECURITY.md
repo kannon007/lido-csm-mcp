@@ -18,10 +18,11 @@ The CLI and MCP server read public chain data and can prepare unsigned transacti
 
 | Control | What it does | What you still need to check |
 | --- | --- | --- |
-| Read-only mode | Omits MCP transaction builders and rejects CLI preparation commands. | Keep full mode disabled unless you intend to review an unsigned transaction. |
+| Read-only mode | Exposes only the 8 Part 1 inspection tools (including `get_operator_portfolio`), omits all 3 MCP transaction builders, and rejects CLI preparation commands. | Keep full mode disabled unless you intend to review an unsigned transaction. |
+| Portfolio bounds | Caps explicit/discovered portfolio aggregation at 20 operators (and 4 modules), enforces same-chain consistency, and redacts endpoint credentials in `failed_reads`. | Inspect `partial_failure`, `totals_complete`, `truncated`, and `discovery.has_more` before relying on totals. |
 | Target verification | Resolves the module through the staking router at a numbered block. Mainnet and Hoodi have fixed `LidoLocator` addresses. | Check the network, module and destination against [Lido’s contract registry](https://docs.lido.fi/deployed-contracts/). Custom networks require your own trusted `LIDO_LOCATOR_ADDRESS`. |
 | Operator restrictions | `LIDO_CSM_OPERATOR_SCOPES` restricts builders by chain, module and operator. A numeric allowlist further limits the permitted IDs. | Confirm the operator and beneficiary. An allowlist cannot establish ownership or consent. |
-| Reward verification | Validates the IPFS tree against the on-chain root before caching it. Claim preparation uses one numbered block per RPC attempt. | Review the claim amount, fee splits, recipient and proof metadata. A later state change can invalidate a simulation. |
+| Reward verification | Validates the IPFS tree against the on-chain root before caching it. Claim preparation uses one numbered block per RPC attempt (allowing at most one single-RPC full-block rebuild on transient block drift/reorg). | Review the claim amount, fee splits, recipient and proof metadata. A later state change can invalidate a simulation. |
 | Transaction review | Checks Safe arguments against encoded calldata and supplies a Ledger review summary. MCP cannot introduce a new handover address or export a cast command. | Verify the actual Safe account or device display. A checksum cannot prove that a transaction matches your intent. |
 
 The client restricts IPFS redirects and caps reward reports at 20 MiB. Treat external text, AI responses and generated commands as untrusted. Review logs before sharing them even when the client redacts endpoint credentials.

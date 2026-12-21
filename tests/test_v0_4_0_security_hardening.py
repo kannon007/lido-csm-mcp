@@ -199,7 +199,7 @@ class TestMcpAndCliPromptInjectionDefenses:
         monkeypatch.delenv("LIDO_CSM_MODE", raising=False)
         assert resolve_mode() == "read-only"
         default_tools = asyncio.run(create_mcp_server().list_tools())
-        assert len(default_tools) == 7
+        assert len(default_tools) == 8
         assert all(not t.name.startswith("prepare_") for t in default_tools)
 
     def test_full_mcp_tool_schemas_annotations_and_handover_restriction(self) -> None:
@@ -207,12 +207,28 @@ class TestMcpAndCliPromptInjectionDefenses:
             t.name: t.model_dump(by_alias=True)
             for t in asyncio.run(create_mcp_server("full").list_tools())
         }
-        assert len(tools) == 10
+        assert len(tools) == 11
 
-        # All 10 tools must accept optional module defaulting to None (so LIDO_CSM_ADDRESS works)
+        # All 10 single-module tools must accept optional module defaulting to None
         for name, tool in tools.items():
+            if name == "get_operator_portfolio":
+                props = tool["inputSchema"]["properties"]
+                for multi_key in ("address", "operators", "modules"):
+                    assert multi_key in props
+                    assert props[multi_key].get("default") is None
+                assert props["max_scan"]["minimum"] == 1
+                assert props["max_scan"]["maximum"] == 2000
+                ann = tool["annotations"]
+                assert ann is not None
+                assert ann["readOnlyHint"] is True
+                assert ann["destructiveHint"] is False
+                continue
             mod_prop = tool["inputSchema"]["properties"]["module"]
             assert mod_prop.get("default") is None, f"{name} hardcoded non-None module default"
+
+        claim_all_prop = tools["prepare_claim_rewards_tx"]["inputSchema"]["properties"]["claim_all"]
+        assert claim_all_prop["type"] == "boolean"
+        assert "default false" in claim_all_prop.get("description", "").lower()
 
         # Part 2 tools MUST be annotated as non-read-only & destructive
         for p2 in (
