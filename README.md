@@ -85,7 +85,7 @@ Read the [signing workflow](docs/signing-workflow.md) and [claim review checklis
 
 ## Tested scenarios
 
-[Release CI](https://github.com/kannon007/lido-csm-mcp/actions/runs/50059593370) passed all 212 tests on each of Python 3.10, 3.11, 3.12 and 3.13. The suite includes 32 tests marked `live`.
+[Release CI](https://github.com/kannon007/lido-csm-mcp/actions/runs/50742665933) passed all 226 tests on each of Python 3.10, 3.11, 3.12 and 3.13. The suite includes 34 tests marked `live`.
 
 | Area | Coverage |
 | --- | --- |
