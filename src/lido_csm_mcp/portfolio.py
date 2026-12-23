@@ -18,8 +18,18 @@ from .abi import (
     wei_to_eth,
     wei_to_eth_str,
 )
-from .client import CSMClient, _NonRetryableValidationError, _validate_bounded_int
-from .security import sanitize_external_text
+from .client import (
+    CSMClient,
+    SnapshotReorgError,
+    _BlockSnapshotGuard,
+    _NonRetryableValidationError,
+    _validate_bounded_int,
+)
+from .security import (
+    TransactionRequestError,
+    parse_configured_chain_id,
+    sanitize_external_text,
+)
 
 MAX_PORTFOLIO_OPERATORS = 20
 MAX_PORTFOLIO_MODULES = 4
@@ -74,17 +84,41 @@ def _detect_connected_chain_id(
     return CSMClient(csm_address=ZERO_ADDRESS).chain_id
 
 
-def _lock_module_snapshot(client: CSMClient) -> tuple[int, int]:
-    """Lock one block number and total operator count for *client*."""
+def _resolve_portfolio_snapshot(client: CSMClient) -> tuple[int, str, Web3, str]:
+    """Atomically resolve latest block number, hash, and anchor endpoint."""
 
-    def _read(w3: Web3, contracts: dict[str, Any]) -> tuple[int, int]:
-        blk = int(w3.eth.block_number)
-        total_ops = int(
-            contracts["csm"].functions.getNodeOperatorsCount().call(block_identifier=blk)
+    def _read(w3: Web3, rpc_url: str, _chain_id: int) -> tuple[int, str, Web3, str]:
+        block = w3.eth.get_block("latest")
+        if not block or block.get("number") is None or block.get("hash") is None:
+            raise RuntimeError("RPC returned incomplete latest block header.")
+        blk_num = int(block["number"])
+        blk_hash = Web3.to_hex(block["hash"])
+        if not blk_hash or blk_hash == "0x":
+            raise RuntimeError("RPC returned empty latest block hash.")
+        return blk_num, blk_hash, w3, rpc_url
+
+    return client._call_w3_with_failover(_read, verify_chain_id=True)
+
+
+def _read_module_total_ops(
+    client: CSMClient,
+    block_number: int,
+    *,
+    block_guard: _BlockSnapshotGuard | None = None,
+) -> int:
+    """Read total operator count for *client* at the pinned *block_number*."""
+
+    def _read(_w3: Web3, contracts: dict[str, Any]) -> int:
+        return int(
+            contracts["csm"].functions.getNodeOperatorsCount().call(block_identifier=block_number)
         )
-        return blk, total_ops
 
-    return client._call_with_failover(_read)
+    return client._call_with_failover(
+        _read,
+        block_identifier=block_number,
+        block_guard=block_guard,
+        verify_chain_id=True,
+    )
 
 
 def _compact_rewards_summary(raw: dict[str, Any]) -> dict[str, Any]:
@@ -126,6 +160,8 @@ def render_portfolio_brief(
         )
 
     is_md = fmt == "markdown"
+    block_number = portfolio.get("block_number")
+    block_hash = portfolio.get("block_hash")
     chain_id = portfolio.get("chain_id")
     mode = portfolio.get("mode")
     address = portfolio.get("address")
@@ -169,15 +205,25 @@ def render_portfolio_brief(
         banner = f"INCOMPLETE SNAPSHOT: Totals may be incomplete ({'; '.join(reasons)})."
         lines.append(f"> **WARNING: {banner}**" if is_md else f"WARNING: {banner}")
 
-    meta_items = [
-        f"Chain ID: {chain_id}",
-        f"Mode: {mode}",
-        f"Status: {status}",
-        f"Modules Snapshot: {snap_str}",
-        f"Totals Complete: {totals_complete}",
-    ]
+    block_display = str(block_number) if block_number is not None else "unavailable"
+    meta_items = [f"Snapshot Block: {block_display}"]
+    if block_hash:
+        meta_items.append(f"Snapshot Block Hash: {sanitize_external_text(block_hash, max_len=80)}")
+    meta_items.extend(
+        [
+            f"Chain ID: {chain_id}",
+            f"Mode: {mode}",
+        ]
+    )
     if address:
-        meta_items.insert(2, f"Address: {address}")
+        meta_items.append(f"Address: {address}")
+    meta_items.extend(
+        [
+            f"Status: {status}",
+            f"Modules Snapshot: {snap_str}",
+            f"Totals Complete: {totals_complete}",
+        ]
+    )
     if is_md:
         lines.extend(f"- {item}" for item in meta_items)
     else:
@@ -386,6 +432,7 @@ def get_operator_portfolio(
         raise _NonRetryableValidationError(
             f"Invalid brief_format {brief_format!r}. Expected 'markdown', 'text', or 'none'."
         )
+    parse_configured_chain_id()
     scan_limit = _validate_bounded_int(max_scan, "max_scan", 1, 2000)
 
     if address is not None and operators is not None:
@@ -456,12 +503,45 @@ def get_operator_portfolio(
     modules_snapshot: dict[str, dict[str, Any]] = {}
     resolved_clients: dict[str, tuple[str, CSMClient]] = {}  # checksum_csm -> (label, client)
     chain_id: int | None = None
+    snapshot_block: int | None = None
+    snapshot_block_hash: str | None = None
+    snapshot_guard: _BlockSnapshotGuard | None = None
+    failed_snapshot_pools: set[tuple[str, ...]] = set()
+
+    def _ensure_portfolio_snapshot(client: CSMClient, mod_label: str) -> int | None:
+        nonlocal snapshot_block, snapshot_block_hash, snapshot_guard
+        if snapshot_block is not None:
+            return snapshot_block
+        pool_key = tuple(client._rpc_urls)
+        if pool_key in failed_snapshot_pools:
+            return None
+        try:
+            blk_num, blk_hash, anchor_w3, anchor_rpc = _resolve_portfolio_snapshot(client)
+        except (ModuleNetworkError, TransactionRequestError):
+            raise
+        except Exception as exc:
+            failed_snapshot_pools.add(pool_key)
+            failed_reads.append(
+                {
+                    "module": mod_label,
+                    "node_operator_id": None,
+                    "stage": "snapshot",
+                    "error_type": type(exc).__name__,
+                    "error": sanitize_external_text(exc, max_len=200),
+                }
+            )
+            return None
+        snapshot_block = blk_num
+        snapshot_block_hash = blk_hash
+        snapshot_guard = _BlockSnapshotGuard(block_number=blk_num, block_hash=blk_hash)
+        snapshot_guard.register_verified_endpoint(anchor_rpc, anchor_w3)
+        return snapshot_block
 
     def _bind_module(mod_ref: str) -> tuple[str, str, CSMClient]:
         nonlocal chain_id
         client = factory(mod_ref)
-        csm_addr = Web3.to_checksum_address(client.csm_address)
         cid = client.chain_id
+        csm_addr = Web3.to_checksum_address(client._resolved_csm_address())
         if chain_id is None:
             chain_id = cid
         elif cid != chain_id:
@@ -521,7 +601,7 @@ def get_operator_portfolio(
         for mod_ref in module_refs:
             try:
                 csm_addr, mod_label, client = _bind_module(mod_ref)
-            except ModuleNetworkError:
+            except (ModuleNetworkError, TransactionRequestError):
                 raise
             except Exception as exc:
                 failed_reads.append(
@@ -539,21 +619,49 @@ def get_operator_portfolio(
                 continue
             seen_modules.add(csm_addr)
 
+            if snapshot_block is None:
+                if _ensure_portfolio_snapshot(client, mod_label) is None:
+                    continue
+            assert snapshot_block is not None and snapshot_guard is not None
+
             try:
-                mod_block, total_ops = _lock_module_snapshot(client)
+                total_ops = _read_module_total_ops(
+                    client, snapshot_block, block_guard=snapshot_guard
+                )
                 modules_snapshot[mod_label] = {
                     "csm_address": csm_addr,
-                    "block_number": mod_block,
+                    "block_number": snapshot_block,
                     "total_operators": total_ops,
                 }
                 found = client.find_node_operators_by_address(
                     target_address,
                     max_scan=scan_limit,
                     start_id=0,
-                    block_identifier=mod_block,
+                    block_identifier=snapshot_block,
+                    _block_guard=snapshot_guard,
+                    _verify_chain_id=True,
                 )
-            except ModuleNetworkError:
+                if chain_id is not None and int(found["chain_id"]) != chain_id:
+                    with client._lock:
+                        client._reset_connection_state()
+                    raise TransactionRequestError(
+                        "CHAIN_MISMATCH",
+                        f"Connected RPC network chain_id={found['chain_id']} changed during "
+                        f"portfolio discovery (expected {chain_id}).",
+                    )
+            except (ModuleNetworkError, TransactionRequestError):
                 raise
+            except SnapshotReorgError as exc:
+                failed_reads.append(
+                    {
+                        "module": mod_label,
+                        "node_operator_id": None,
+                        "stage": "snapshot",
+                        "error_type": type(exc).__name__,
+                        "error": sanitize_external_text(exc, max_len=200),
+                    }
+                )
+                continue
             except Exception as exc:
                 failed_reads.append(
                     {
@@ -568,7 +676,7 @@ def get_operator_portfolio(
 
             per_module_discovery[mod_label] = {
                 "csm_address": csm_addr,
-                "block_number": mod_block,
+                "block_number": snapshot_block,
                 "scanned_operators": found["scanned_operators"],
                 "total_operators": found["total_operators"],
                 "has_more": found["has_more"],
@@ -643,7 +751,7 @@ def get_operator_portfolio(
         for ref in explicit_refs:
             try:
                 csm_addr, mod_label, client = _bind_module(ref.module)
-            except ModuleNetworkError:
+            except (ModuleNetworkError, TransactionRequestError):
                 raise
             except Exception as exc:
                 failed_reads.append(
@@ -657,16 +765,34 @@ def get_operator_portfolio(
                 )
                 continue
 
+            if snapshot_block is None:
+                if _ensure_portfolio_snapshot(client, mod_label) is None:
+                    continue
+            assert snapshot_block is not None and snapshot_guard is not None
+
             if mod_label not in modules_snapshot:
                 try:
-                    mod_block, total_ops = _lock_module_snapshot(client)
+                    total_ops = _read_module_total_ops(
+                        client, snapshot_block, block_guard=snapshot_guard
+                    )
                     modules_snapshot[mod_label] = {
                         "csm_address": csm_addr,
-                        "block_number": mod_block,
+                        "block_number": snapshot_block,
                         "total_operators": total_ops,
                     }
-                except ModuleNetworkError:
+                except (ModuleNetworkError, TransactionRequestError):
                     raise
+                except SnapshotReorgError as exc:
+                    failed_reads.append(
+                        {
+                            "module": mod_label,
+                            "node_operator_id": ref.node_operator_id,
+                            "stage": "snapshot",
+                            "error_type": type(exc).__name__,
+                            "error": sanitize_external_text(exc, max_len=200),
+                        }
+                    )
+                    continue
                 except Exception as exc:
                     failed_reads.append(
                         {
@@ -729,11 +855,35 @@ def get_operator_portfolio(
 
     for csm_addr, mod_label, op_id, roles_matched in target_entries:
         _, client = resolved_clients[csm_addr]
-        mod_block = int(modules_snapshot[mod_label]["block_number"])
+        assert snapshot_block is not None and snapshot_guard is not None
         try:
-            health_res = client.get_node_operator_health(op_id, block_identifier=mod_block)
-        except ModuleNetworkError:
+            health_res = client.get_node_operator_health(
+                op_id,
+                block_identifier=snapshot_block,
+                _block_guard=snapshot_guard,
+                _verify_chain_id=True,
+            )
+            if chain_id is not None and int(health_res["chain_id"]) != chain_id:
+                with client._lock:
+                    client._reset_connection_state()
+                raise TransactionRequestError(
+                    "CHAIN_MISMATCH",
+                    f"Connected RPC network chain_id={health_res['chain_id']} changed during "
+                    f"portfolio health read (expected {chain_id}).",
+                )
+        except (ModuleNetworkError, TransactionRequestError):
             raise
+        except SnapshotReorgError as exc:
+            failed_reads.append(
+                {
+                    "module": mod_label,
+                    "node_operator_id": op_id,
+                    "stage": "snapshot",
+                    "error_type": type(exc).__name__,
+                    "error": sanitize_external_text(exc, max_len=200),
+                }
+            )
+            continue
         except Exception as exc:
             failed_reads.append(
                 {
@@ -784,7 +934,21 @@ def get_operator_portfolio(
         rewards_error: str | None = None
         if include_rewards:
             try:
-                raw_rew = client.get_unclaimed_rewards_proof(op_id, block_identifier=mod_block)
+                raw_rew = client.get_unclaimed_rewards_proof(
+                    op_id,
+                    block_identifier=snapshot_block,
+                    allow_latest_fallback=False,
+                    _block_guard=snapshot_guard,
+                    _verify_chain_id=True,
+                )
+                if chain_id is not None and int(raw_rew["chain_id"]) != chain_id:
+                    with client._lock:
+                        client._reset_connection_state()
+                    raise TransactionRequestError(
+                        "CHAIN_MISMATCH",
+                        f"Connected RPC network chain_id={raw_rew['chain_id']} changed during "
+                        f"portfolio rewards read (expected {chain_id}).",
+                    )
                 rewards_summary = _compact_rewards_summary(raw_rew)
                 succeeded_rewards += 1
                 total_claimable_bond_shares += int(raw_rew["claimable_bond_shares"])
@@ -794,8 +958,19 @@ def get_operator_portfolio(
                 total_claimable_bond_eth_wei += int(raw_rew["claimable_bond_wei"])
                 total_unclaimed_rewards_eth_wei += int(raw_rew["unclaimed_rewards_wei"])
                 total_net_claimable_eth_wei += int(raw_rew["total_claimable_eth_wei"])
-            except ModuleNetworkError:
+            except (ModuleNetworkError, TransactionRequestError):
                 raise
+            except SnapshotReorgError as exc:
+                rewards_error = sanitize_external_text(exc, max_len=200)
+                failed_reads.append(
+                    {
+                        "module": mod_label,
+                        "node_operator_id": op_id,
+                        "stage": "snapshot",
+                        "error_type": type(exc).__name__,
+                        "error": rewards_error,
+                    }
+                )
             except Exception as exc:
                 rewards_error = sanitize_external_text(exc, max_len=200)
                 failed_reads.append(
@@ -824,6 +999,28 @@ def get_operator_portfolio(
         if rewards_error is not None:
             record["rewards_error"] = rewards_error
         operator_records.append(record)
+
+    if (
+        snapshot_guard is not None
+        and snapshot_block is not None
+        and snapshot_block_hash is not None
+    ):
+        final_failures = snapshot_guard.verify_all_endpoints_final()
+        for _rpc_url, final_exc in final_failures:
+            failed_reads.append(
+                {
+                    "module": "portfolio",
+                    "node_operator_id": None,
+                    "stage": "snapshot",
+                    "error_type": type(final_exc).__name__,
+                    "error": sanitize_external_text(final_exc, max_len=200),
+                }
+            )
+            warnings.append(
+                f"Portfolio snapshot block {snapshot_block} hash verification failed "
+                f"({type(final_exc).__name__}); chain state may have reorged during "
+                "reads—retry request."
+            )
 
     partial_failure = len(failed_reads) > 0
     has_discovery_gaps = bool(
@@ -882,6 +1079,8 @@ def get_operator_portfolio(
 
     portfolio: dict[str, Any] = {
         "chain_id": chain_id,
+        "block_number": snapshot_block,
+        "block_hash": snapshot_block_hash,
         "mode": mode,
         "address": target_address,
         "modules_source": modules_source,

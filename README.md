@@ -14,7 +14,7 @@ Check deposit delays, bond health and rewards for Lido Community Staking Module 
 **Waiting for a deposit?** Use [uv](https://docs.astral.sh/uv/) to check the Mainnet `0x02` module. You can run this on a separate computer without connecting a wallet, validator client or AI service.
 
 ```bash
-uvx lido-csm-mcp@0.5.0 --mode read-only --cli queue-diag --module 0x02
+uvx lido-csm-mcp@0.5.1 --mode read-only --cli queue-diag --module 0x02
 ```
 
 Check `chain_id` and `block_number` first. The default RPC pool connects to Mainnet. If you set `ETH_RPC_URL`, the command uses that network. RPC providers can see the queries.
@@ -22,7 +22,7 @@ Check `chain_id` and `block_number` first. The default RPC pool connects to Main
 To include your bond and keys, replace `0` with your [CSM operator ID](docs/operator-faq.md#how-do-i-find-my-operator-id) in the selected module.
 
 ```bash
-uvx lido-csm-mcp@0.5.0 --mode read-only --cli queue-diag 0 --module 0x02
+uvx lido-csm-mcp@0.5.1 --mode read-only --cli queue-diag 0 --module 0x02
 ```
 
 ### Read the result
@@ -85,7 +85,7 @@ Read the [signing workflow](docs/signing-workflow.md) and [claim review checklis
 
 ## Tested scenarios
 
-[Release CI](https://github.com/kannon007/lido-csm-mcp/actions/runs/50742665933) passed all 226 tests on each of Python 3.10, 3.11, 3.12 and 3.13. The suite includes 34 tests marked `live`.
+The zero-mock test suite contains 302 tests (266 deterministic/loopback tests and 36 tests marked `live`), verified locally on Python 3.13 for 0.5.1 (prior [0.5.0 Release CI](https://github.com/kannon007/lido-csm-mcp/actions/runs/50742665933) verified Python 3.10–3.13).
 
 | Area | Coverage |
 | --- | --- |

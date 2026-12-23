@@ -286,6 +286,24 @@ class TestLiveClaimRewardsOpsBuilder:
         assert res["unsigned_tx"]["function"].startswith(f"{expected_fn}(")
         assert res["simulation"]["ok"] is True
 
+        lv = res["ledger_verification"]
+        assert lv["claim_mode"] == "full_max_uint256"
+        assert lv["claim_all"] is True and type(lv["claim_all"]) is bool
+        assert lv["amount_unit"] == expected_unit
+        assert lv["amount_param_wei"] == str(UINT256_MAX)
+        assert lv["requested_display"] == res["requested_display"]
+        expected_est_wei = (
+            res["claim_preview"]["net_claimable_shares"]
+            if expected_unit == "wsteth"
+            else res["claim_preview"]["net_claimable_steth_wei"]
+        )
+        assert lv["estimated_claim_wei"] == expected_est_wei
+        assert int(lv["estimated_claim_wei"]) > 0
+        assert lv["estimated_claim_display"].endswith(
+            " wstETH" if expected_unit == "wsteth" else " stETH"
+        )
+        assert "UINT256_MAX" in lv["amount_basis_note"]
+
         # Verify on-chain simulation return value is a positive uint256 (shares / wstETH / reqId)
         ret_hex = res["simulation"]["return_data"]
         assert ret_hex.startswith("0x") and len(ret_hex) == 66
@@ -309,7 +327,7 @@ class TestLiveClaimRewardsOpsBuilder:
         else:
             assert dec_cum == 0
 
-    @pytest.mark.parametrize("asset", ["steth", "wsteth"])
+    @pytest.mark.parametrize("asset", ["steth", "wsteth", "unsteth"])
     def test_live_mainnet_partial_claim_steth_and_wsteth(
         self,
         mainnet_0x01_client: CSMClient,
@@ -320,10 +338,26 @@ class TestLiveClaimRewardsOpsBuilder:
         builder = CSMOpsBuilder(mainnet_0x01_client)
         res = builder.prepare_claim_rewards_tx(node_operator_id=op_id, amount="0.01", asset=asset)
 
+        expected_unit = "wsteth" if asset == "wsteth" else "steth"
         assert res["claim_mode"] == "partial"
-        assert res["amount_unit"] == asset
+        assert res["amount_unit"] == expected_unit
         assert res["amount_param_wei"] == "10000000000000000"
         assert res["simulation"]["ok"] is True
+
+        lv = res["ledger_verification"]
+        assert lv["claim_mode"] == "partial"
+        assert lv["claim_all"] is False and type(lv["claim_all"]) is bool
+        assert lv["amount_unit"] == expected_unit
+        assert lv["amount_param_wei"] == "10000000000000000"
+        assert lv["requested_display"] == res["requested_display"]
+        if asset == "unsteth":
+            assert 0 < int(lv["estimated_claim_wei"]) <= 10000000000000000
+        else:
+            assert lv["estimated_claim_wei"] == "10000000000000000"
+        assert lv["estimated_claim_display"].endswith(
+            " wstETH" if expected_unit == "wsteth" else " stETH"
+        )
+        assert f"block {lv['block_number']}" in lv["amount_basis_note"]
 
     def test_live_mainnet_unsteth_below_wq_min_warns_and_reverts_onchain(
         self,

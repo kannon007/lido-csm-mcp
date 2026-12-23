@@ -24,6 +24,7 @@ from .abi import (
     WQ_MAX_STETH_WITHDRAWAL_WEI,
     WQ_MIN_STETH_WITHDRAWAL_WEI,
     ZERO_ADDRESS,
+    ModuleNetworkError,
     encode_contract_call_hex,
     eth_to_wei,
     wei_to_eth_str,
@@ -33,6 +34,7 @@ from .security import (
     enforce_allowed_operator_id,
     format_address_groups,
     operator_scopes,
+    parse_configured_chain_id,
     sanitize_external_text,
 )
 
@@ -338,6 +340,7 @@ def _build_ledger_verification(
     expected_caller: str | None = None,
     eligible_callers: list[str] | None = None,
     extra_addresses: dict[str, str] | None = None,
+    extra_fields: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return the operator's review fields. The block refers to target verification."""
     block: dict[str, Any] = {
@@ -363,6 +366,13 @@ def _build_ledger_verification(
         for key, addr in extra_addresses.items():
             block[key] = addr
             block[f"{key}_grouped"] = format_address_groups(addr)
+    if extra_fields:
+        for key, val in extra_fields.items():
+            if key in block:
+                raise ValueError(
+                    f"extra_fields cannot overwrite existing ledger_verification key {key!r}"
+                )
+            block[key] = val
     return block
 
 
@@ -393,9 +403,20 @@ class CSMOpsBuilder:
     ) -> None:
         self._client = client
         self._allowed_operator_ids = allowed_operator_ids
+        self._configured_chain_id = parse_configured_chain_id()
         self._scopes = operator_scopes()
         self._expected_chain_id = expected_chain_id
         self._export_cast = export_cast
+        if (
+            self._configured_chain_id is not None
+            and self._expected_chain_id is not None
+            and self._expected_chain_id != self._configured_chain_id
+        ):
+            raise TransactionRequestError(
+                "CHAIN_MISMATCH",
+                f"Expected transaction network chain_id={self._expected_chain_id} does not match "
+                f"configured LIDO_CSM_CHAIN_ID={self._configured_chain_id}.",
+            )
         sender = os.environ.get("LIDO_CSM_SENDER")
         self._sender: str | None = None
         if sender is not None:
@@ -422,18 +443,53 @@ class CSMOpsBuilder:
             )
         return self._sender
 
+    def _precheck_chain_and_scope(self) -> None:
+        configured_chain_id = parse_configured_chain_id()
+        if (
+            configured_chain_id is not None
+            and self._expected_chain_id is not None
+            and self._expected_chain_id != configured_chain_id
+        ):
+            raise TransactionRequestError(
+                "CHAIN_MISMATCH",
+                f"Expected transaction network chain_id={self._expected_chain_id} does not match "
+                f"configured LIDO_CSM_CHAIN_ID={configured_chain_id}.",
+            )
+        if self._scopes is not None and configured_chain_id is not None:
+            effective_scopes = {s for s in self._scopes if s[0] == configured_chain_id}
+            if not effective_scopes:
+                raise TransactionRequestError(
+                    "OPERATOR_SCOPE_DENIED",
+                    "Transaction blocked by LIDO_CSM_OPERATOR_SCOPES (no scopes match "
+                    f"LIDO_CSM_CHAIN_ID={configured_chain_id}). Stop here. "
+                    "Do not retry or substitute another module, network or operator.",
+                )
+
     def _check_target(self, target: dict[str, Any], op_id: int) -> None:
         chain = target["chain_id"]
+        configured_chain_id = parse_configured_chain_id()
+        if configured_chain_id is not None and chain != configured_chain_id:
+            raise TransactionRequestError(
+                "CHAIN_MISMATCH",
+                f"Unexpected transaction network chain_id={chain}; "
+                f"configured LIDO_CSM_CHAIN_ID={configured_chain_id}. Check the configured RPC.",
+            )
         if self._expected_chain_id is not None and chain != self._expected_chain_id:
             raise TransactionRequestError(
                 "CHAIN_MISMATCH", "Unexpected transaction network. Check the configured RPC."
             )
-        if self._scopes is not None and (chain, target["csm_address"], op_id) not in self._scopes:
-            raise TransactionRequestError(
-                "OPERATOR_SCOPE_DENIED",
-                "Transaction blocked by LIDO_CSM_OPERATOR_SCOPES. Stop here. "
-                "Do not retry or substitute another module, network or operator.",
+        if self._scopes is not None:
+            effective_scopes = (
+                frozenset(s for s in self._scopes if s[0] == configured_chain_id)
+                if configured_chain_id is not None
+                else self._scopes
             )
+            if (chain, target["csm_address"], op_id) not in effective_scopes:
+                raise TransactionRequestError(
+                    "OPERATOR_SCOPE_DENIED",
+                    "Transaction blocked by LIDO_CSM_OPERATOR_SCOPES. Stop here. "
+                    "Do not retry or substitute another module, network or operator.",
+                )
 
     def _simulation_failure(
         self,
@@ -465,6 +521,7 @@ class CSMOpsBuilder:
         block_identifier: int | str = "latest",
         *,
         snapshot: _ClaimSnapshot | None = None,
+        expected_chain_id: int | None = None,
     ) -> dict[str, Any]:
         from .client import _is_contract_revert
 
@@ -483,16 +540,26 @@ class CSMOpsBuilder:
             "state_override_used": False,
         }
 
+        sim_w3: Web3 | None = None
+        sim_result: dict[str, Any] | None = None
+
         if use_balance_override:
             state_override = {caller: {"balance": hex(value_wei + 10**18)}}
             try:
-                raw_result = self._client.eth_call(tx_params, block_identifier, state_override)
-                return {
+                raw_result, sim_w3 = self._client._eth_call_on_bound_w3(
+                    tx_params,
+                    block_identifier,
+                    state_override,
+                    verify_chain_id=True,
+                )
+                sim_result = {
                     **context,
                     "ok": True,
                     "state_override_used": True,
                     "return_data": _bytes_to_0x_hex(raw_result),
                 }
+            except (TransactionRequestError, ModuleNetworkError):
+                raise
             except Exception as override_exc:
                 if _is_contract_revert(override_exc):
                     return {
@@ -506,18 +573,44 @@ class CSMOpsBuilder:
                     sanitize_external_text(override_exc),
                 )
 
-        try:
-            if snapshot is not None:
-                raw_result = bytes(
-                    snapshot.w3.eth.call(cast("TxParams", tx_params), snapshot.block_number)
-                )
-            else:
-                raw_result = self._client.eth_call(tx_params, block_identifier)
-            return {**context, "ok": True, "return_data": _bytes_to_0x_hex(raw_result)}
-        except Exception as exc:
-            if snapshot is not None and not _is_contract_revert(exc):
+        if sim_result is None:
+            try:
+                if snapshot is not None:
+                    raw_result = bytes(
+                        snapshot.w3.eth.call(cast("TxParams", tx_params), snapshot.block_number)
+                    )
+                    sim_w3 = snapshot.w3
+                else:
+                    raw_result, sim_w3 = self._client._eth_call_on_bound_w3(
+                        tx_params,
+                        block_identifier,
+                        verify_chain_id=True,
+                    )
+                sim_result = {**context, "ok": True, "return_data": _bytes_to_0x_hex(raw_result)}
+            except (TransactionRequestError, ModuleNetworkError):
                 raise
-            return {**context, "ok": False, "error": sanitize_external_text(exc, max_len=240)}
+            except Exception as exc:
+                if snapshot is not None and not _is_contract_revert(exc):
+                    raise
+                return {**context, "ok": False, "error": sanitize_external_text(exc, max_len=240)}
+
+        if snapshot is None and expected_chain_id is not None:
+            assert sim_w3 is not None
+            try:
+                self._client._verify_live_chain_id_on_w3(
+                    sim_w3,
+                    expected_chain_id=expected_chain_id,
+                )
+            except (TransactionRequestError, ModuleNetworkError):
+                raise
+            except Exception as exc:
+                return {
+                    **sim_result,
+                    "ok": False,
+                    "error": sanitize_external_text(exc, max_len=240),
+                }
+
+        return sim_result
 
     def prepare_bond_topup_tx(
         self,
@@ -527,6 +620,7 @@ class CSMOpsBuilder:
         """Prepare an unsigned CSAccounting.depositETH(nodeOperatorId) bond top-up transaction."""
         op_id = _validate_non_negative_int(node_operator_id, "node_operator_id")
         enforce_allowed_operator_id(op_id, self._allowed_operator_ids)
+        self._precheck_chain_and_scope()
 
         target_verification = self._client.verify_pinned_targets(require_accounting=True)
         self._check_target(target_verification, op_id)
@@ -536,7 +630,17 @@ class CSMOpsBuilder:
             target_verification["accounting_address"], "accounting_address"
         )
 
-        health = self._client.get_node_operator_health(op_id, block_identifier=pinned_block)
+        health = self._client.get_node_operator_health(
+            op_id, block_identifier=pinned_block, _verify_chain_id=True
+        )
+        if int(health["chain_id"]) != chain_id:
+            with self._client._lock:
+                self._client._reset_connection_state()
+            raise TransactionRequestError(
+                "CHAIN_MISMATCH",
+                f"Connected RPC network chain_id={health['chain_id']} changed during "
+                f"bond top-up preparation (expected {chain_id}).",
+            )
         bond = health["bond"]
         deficit_wei = int(bond["excess_or_deficit_wei"])
 
@@ -569,9 +673,7 @@ class CSMOpsBuilder:
                     "double-check amount and beneficiary addresses before signing."
                 )
 
-        accounting_write = self._client.w3.eth.contract(
-            address=accounting_addr, abi=ACCOUNTING_WRITE_ABI
-        )
+        accounting_write = Web3().eth.contract(address=accounting_addr, abi=ACCOUNTING_WRITE_ABI)
         data_hex = encode_contract_call_hex(accounting_write, "depositETH", [op_id])
 
         addrs = health.get("addresses", {})
@@ -599,6 +701,7 @@ class CSMOpsBuilder:
             value_wei=value_wei,
             use_balance_override=self._sender is None,
             block_identifier=pinned_block,
+            expected_chain_id=chain_id,
         )
         if simulation.get("ok") is not True:
             return self._simulation_failure(
@@ -699,6 +802,7 @@ class CSMOpsBuilder:
         """Prepare an unsigned CSAccounting.claimRewards{StETH,WstETH,UnstETH} transaction."""
         op_id = _validate_non_negative_int(node_operator_id, "node_operator_id")
         enforce_allowed_operator_id(op_id, self._allowed_operator_ids)
+        self._precheck_chain_and_scope()
 
         if not isinstance(claim_all, bool) or (claim_all and amount is not None):
             raise TransactionRequestError(
@@ -924,6 +1028,28 @@ class CSMOpsBuilder:
             else None
         )
         fn_sig = f"{fn_name}(uint256,uint256,uint256,bytes32[])"
+        if claim_all:
+            estimated_claim_wei_int = (
+                total_claimable_shares if amount_unit == "wsteth" else total_claimable_eth_wei
+            )
+        elif asset_norm == "unsteth":
+            estimated_claim_wei_int = rounded_steth_wei
+        else:
+            estimated_claim_wei_int = amount_param_wei
+        display_unit = "wstETH" if amount_unit == "wsteth" else "stETH"
+        estimated_claim_display = f"{wei_to_eth_str(estimated_claim_wei_int)} {display_unit}"
+        if claim_all:
+            amount_basis_note = (
+                "amount_param_wei is the on-chain calldata cap (UINT256_MAX withdraws all "
+                "available rewards and excess bond); estimated_claim_wei is the snapshot "
+                f"estimate at block {pinned_block} and may differ at execution."
+            )
+        else:
+            amount_basis_note = (
+                f"amount_param_wei is the on-chain calldata upper bound in {display_unit}; "
+                f"estimated_claim_wei is the snapshot estimate at block {pinned_block} and "
+                "actual payout may differ at execution."
+            )
         ledger_verification = _build_ledger_verification(
             chain_id=chain_id,
             block_number=pinned_block,
@@ -935,6 +1061,16 @@ class CSMOpsBuilder:
             expected_caller=caller,
             eligible_callers=eligible_callers,
             extra_addresses={"recipient_reward": reward_addr},
+            extra_fields={
+                "claim_mode": claim_mode,
+                "claim_all": claim_all,
+                "amount_unit": amount_unit,
+                "amount_param_wei": str(amount_param_wei),
+                "requested_display": requested_display,
+                "estimated_claim_wei": str(estimated_claim_wei_int),
+                "estimated_claim_display": estimated_claim_display,
+                "amount_basis_note": amount_basis_note,
+            },
         )
 
         return {
@@ -1003,6 +1139,7 @@ class CSMOpsBuilder:
         """
         op_id = _validate_non_negative_int(node_operator_id, "node_operator_id")
         enforce_allowed_operator_id(op_id, self._allowed_operator_ids)
+        self._precheck_chain_and_scope()
 
         if not isinstance(role, str):
             raise ValueError(f"Unsupported role: {role!r}")
@@ -1035,14 +1172,24 @@ class CSMOpsBuilder:
         csm_addr = _validate_checksum_address(target_verification["csm_address"], "csm_address")
         steth_addr_lower = target_verification["steth_address"].lower()
 
-        health = self._client.get_node_operator_health(op_id, block_identifier=pinned_block)
+        health = self._client.get_node_operator_health(
+            op_id, block_identifier=pinned_block, _verify_chain_id=True
+        )
+        if int(health["chain_id"]) != chain_id:
+            with self._client._lock:
+                self._client._reset_connection_state()
+            raise TransactionRequestError(
+                "CHAIN_MISMATCH",
+                f"Connected RPC network chain_id={health['chain_id']} changed during "
+                f"address handover preparation (expected {chain_id}).",
+            )
         addrs = health["addresses"]
         manager_cs = _validate_checksum_address(addrs["manager"], "manager_address")
         reward_cs = _validate_checksum_address(addrs["reward"], "reward_address")
         prop_mgr_cs = _validate_checksum_address(addrs["proposed_manager"], "proposed_manager")
         prop_rew_cs = _validate_checksum_address(addrs["proposed_reward"], "proposed_reward")
 
-        csm_write = self._client.w3.eth.contract(address=csm_addr, abi=CSM_WRITE_ABI)
+        csm_write = Web3().eth.contract(address=csm_addr, abi=CSM_WRITE_ABI)
         warnings: list[str] = []
         extra_ledger_addrs: dict[str, str] = {}
 
@@ -1224,6 +1371,7 @@ class CSMOpsBuilder:
             value_wei=0,
             use_balance_override=False,
             block_identifier=pinned_block,
+            expected_chain_id=chain_id,
         )
         if simulation.get("ok") is not True:
             return self._simulation_failure(

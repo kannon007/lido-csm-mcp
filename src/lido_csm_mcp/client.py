@@ -7,8 +7,9 @@ import logging
 import os
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, TypeVar, cast
 
 from eth_abi import decode as abi_decode
@@ -52,6 +53,8 @@ from lido_csm_mcp.operator_diagnostics import (
 from lido_csm_mcp.queue_diagnosis import at_share_limit, classify_deposit_queue_diagnosis
 from lido_csm_mcp.security import (
     PINNED_LIDO_LOCATORS,
+    TransactionRequestError,
+    parse_configured_chain_id,
     redact_url,
     resolve_pinned_lido_locator,
     sanitize_external_text,
@@ -68,6 +71,93 @@ _MAX_QUEUE_LOWEST_PRIORITY = 32
 _MAX_STAKING_MODULES = 64
 _ETH_PER_VALIDATOR_WEI = 32 * 10**18
 _ETH_PER_VALIDATOR_GWEI = 32 * 10**9
+_CONTRACT_CACHE_MAX_SIZE = 32
+
+
+class SnapshotReorgError(RuntimeError):
+    """Raised when a pinned snapshot block hash mismatches or becomes unavailable."""
+
+
+@dataclass
+class _BlockSnapshotGuard:
+    """Enforces one (block_number, block_hash) across every endpoint in a portfolio run."""
+
+    block_number: int
+    block_hash: str
+    verified_endpoints: dict[str, Web3] = field(default_factory=dict)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def register_verified_endpoint(self, rpc_url: str, w3: Web3) -> None:
+        with self._lock:
+            self.verified_endpoints[rpc_url] = w3
+
+    def ensure_endpoint_matches(self, w3: Web3, rpc_url: str) -> None:
+        """Verify *rpc_url* serves the exact pinned block hash before any read on it."""
+        with self._lock:
+            if rpc_url in self.verified_endpoints:
+                return
+        try:
+            block = w3.eth.get_block(self.block_number)
+        except (ModuleNetworkError, TransactionRequestError):
+            raise
+        except Exception as exc:
+            if _is_block_state_unavailable(exc):
+                raise SnapshotReorgError(
+                    f"Endpoint {redact_url(rpc_url)} does not have snapshot block "
+                    f"{self.block_number}; refusing forked or pruned state."
+                ) from exc
+            raise
+        if not block or block.get("hash") is None:
+            raise SnapshotReorgError(
+                f"Endpoint {redact_url(rpc_url)} returned missing header/hash for snapshot block "
+                f"{self.block_number}."
+            )
+        actual_hash = Web3.to_hex(block["hash"])
+        if actual_hash.lower() != self.block_hash.lower():
+            raise SnapshotReorgError(
+                f"Endpoint {redact_url(rpc_url)} has forked hash for snapshot block "
+                f"{self.block_number} (expected {self.block_hash}, got {actual_hash})."
+            )
+        with self._lock:
+            self.verified_endpoints[rpc_url] = w3
+
+    def verify_all_endpoints_final(self) -> list[tuple[str, Exception]]:
+        """Recheck every participating endpoint at end-of-read to detect mid-run reorgs."""
+        with self._lock:
+            endpoints = list(self.verified_endpoints.items())
+        failures: list[tuple[str, Exception]] = []
+        for rpc_url, w3 in endpoints:
+            try:
+                block = w3.eth.get_block(self.block_number)
+                if not block or block.get("hash") is None:
+                    raise SnapshotReorgError(
+                        f"Endpoint {redact_url(rpc_url)} lost snapshot block "
+                        f"{self.block_number} header/hash during read; retry request."
+                    )
+                actual_hash = Web3.to_hex(block["hash"])
+                if actual_hash.lower() != self.block_hash.lower():
+                    raise SnapshotReorgError(
+                        f"Endpoint {redact_url(rpc_url)} block {self.block_number} hash changed "
+                        f"({self.block_hash} -> {actual_hash}); retry request."
+                    )
+            except (ModuleNetworkError, TransactionRequestError):
+                raise
+            except SnapshotReorgError as exc:
+                failures.append((rpc_url, exc))
+            except Exception as exc:
+                if _is_block_state_unavailable(exc):
+                    failures.append(
+                        (
+                            rpc_url,
+                            SnapshotReorgError(
+                                f"Endpoint {redact_url(rpc_url)} snapshot block "
+                                f"{self.block_number} is no longer available; retry request."
+                            ),
+                        )
+                    )
+                else:
+                    failures.append((rpc_url, exc))
+        return failures
 
 
 @dataclass(frozen=True)
@@ -82,6 +172,18 @@ class _ClaimSnapshot:
 
     def read(self, fn: Callable[[Web3, dict[str, Any]], _T]) -> _T:
         return fn(self.w3, self.contracts)
+
+
+@dataclass(frozen=True)
+class _BlockCallContext:
+    """Immutable per-attempt snapshot context for single-block read callbacks."""
+
+    w3: Web3
+    contracts: dict[str, Any]
+    block_number: int
+    chain_id: int
+    active_rpc: str
+    addresses: dict[str, str]
 
 
 _NON_REVERT_RPC_PHRASES: tuple[str, ...] = (
@@ -188,7 +290,9 @@ def _call_pinned_or_latest(
 
 def _is_non_retryable(exc: Exception) -> bool:
     """Return True if *exc* must propagate immediately without triggering RPC failover."""
-    if _is_contract_revert(exc) or isinstance(exc, _NonRetryableValidationError):
+    if _is_contract_revert(exc) or isinstance(
+        exc, (_NonRetryableValidationError, TransactionRequestError, ModuleNetworkError)
+    ):
         return True
     return (
         isinstance(exc, ValueError)
@@ -284,7 +388,7 @@ def _multicall_chunked(
             results.extend((bool(ok), bytes(ret)) for ok, ret in raw_results)
             offset += len(batch)
         except Exception as exc:
-            if _is_contract_revert(exc):
+            if _is_non_retryable(exc):
                 raise
             if (
                 current_chunk > _MIN_MULTICALL_CHUNK
@@ -347,6 +451,8 @@ class CSMClient:
         if not resolved_rpcs:
             raise _NonRetryableValidationError("At least one Ethereum RPC URL must be configured.")
 
+        parse_configured_chain_id()
+
         self._module_ref = normalize_module(
             (csm_address or "").strip()
             or (module or "").strip()
@@ -364,24 +470,54 @@ class CSMClient:
         self._expected_chain_id: int | None = None
         self._contracts: dict[str, Any] = {}
         self._addresses: dict[str, str] = {}
+        self._contract_cache: OrderedDict[
+            tuple[int, str, int, str | None], tuple[dict[str, Any], dict[str, str]]
+        ] = OrderedDict()
+
+    def _reset_connection_state(self) -> None:
+        """Clear cached RPC connection, chain ID, and block-scoped contract bindings."""
+        self._w3 = None
+        self._active_rpc = None
+        self._chain_id = None
+        self._csm_address = None
+        self._expected_chain_id = None
+        self._contracts = {}
+        self._addresses = {}
+        self._contract_cache.clear()
+
+    def _resolved_csm_address(self) -> str:
+        """Internal helper for already-verified same-request paths."""
+        if self._csm_address is None:
+            if self._module_ref not in CSM_MODULES:
+                return self._module_ref
+            self._connect(verify_chain_id=False)
+        assert self._csm_address is not None
+        return self._csm_address
 
     @property
     def csm_address(self) -> str:
         """Aliases bind to the same network as the connection, including on failover."""
+        parse_configured_chain_id()
+        with self._lock:
+            has_cached_conn = self._w3 is not None
+        if has_cached_conn:
+            self._call_w3_with_failover(lambda _w3, _rpc, _cid: None, verify_chain_id=True)
+            return self._resolved_csm_address()
         if self._csm_address is None:
             if self._module_ref not in CSM_MODULES:
                 return self._module_ref
-            self._connect()
+            self._call_w3_with_failover(lambda _w3, _rpc, _cid: None, verify_chain_id=True)
         assert self._csm_address is not None
         return self._csm_address
 
     def _module_id(self) -> str:
         if self._module_ref in CSM_MODULES:
             return self._module_ref
+        resolved = self._resolved_csm_address()
         for alias, addr in CSM_MODULES.items():
-            if Web3.to_checksum_address(addr) == self.csm_address:
+            if Web3.to_checksum_address(addr) == resolved:
                 return alias
-        return self.csm_address
+        return resolved
 
     @property
     def module(self) -> str:
@@ -389,29 +525,83 @@ class CSMClient:
 
     @property
     def w3(self) -> Web3:
-        return self._connect()
+        return self._call_w3_with_failover(lambda w3, _rpc, _cid: w3, verify_chain_id=True)
 
     @property
     def accounting_address(self) -> str:
-        with self._lock:
-            self._ensure_contracts()
-            return self._addresses["accounting"]
+        return self._call_at_single_block(
+            lambda _w3, contracts, _blk: Web3.to_checksum_address(contracts["accounting"].address),
+            verify_chain_id=True,
+        )
 
     def _get_chain_id(self, w3: Web3) -> int:
-        if self._chain_id is not None:
-            return self._chain_id
-        self._chain_id = int(w3.eth.chain_id)
-        return self._chain_id
+        configured_chain_id = parse_configured_chain_id()
+        with self._lock:
+            cached = self._chain_id
+        if cached is not None:
+            if configured_chain_id is not None and cached != configured_chain_id:
+                with self._lock:
+                    self._reset_connection_state()
+                raise TransactionRequestError(
+                    "CHAIN_MISMATCH",
+                    f"Connected RPC network chain_id={cached} does not match "
+                    f"configured LIDO_CSM_CHAIN_ID={configured_chain_id}.",
+                )
+            return cached
+        live_chain_id = int(w3.eth.chain_id)
+        if configured_chain_id is not None and live_chain_id != configured_chain_id:
+            with self._lock:
+                self._reset_connection_state()
+            raise TransactionRequestError(
+                "CHAIN_MISMATCH",
+                f"Connected RPC network chain_id={live_chain_id} does not match "
+                f"configured LIDO_CSM_CHAIN_ID={configured_chain_id}.",
+            )
+        return live_chain_id
 
     @property
     def chain_id(self) -> int:
-        with self._lock:
-            if self._chain_id is not None:
-                return self._chain_id
-            w3 = self._connect()
-            if self._chain_id is None:
-                self._chain_id = int(w3.eth.chain_id)
-            return self._chain_id
+        return self._call_w3_with_failover(
+            lambda _w3, _rpc, cid: cid,
+            verify_chain_id=True,
+        )
+
+    def _verify_live_chain_id_on_w3(
+        self,
+        w3: Web3,
+        *,
+        expected_chain_id: int,
+    ) -> None:
+        """Re-verify live eth_chainId directly on the EXACT *w3* that ran simulation.
+
+        Never fails over to another endpoint: if the simulating endpoint returns a wrong
+        chain ID or fails to answer, connection state is reset and the caller fails closed.
+        """
+        configured_chain_id = parse_configured_chain_id()
+        try:
+            live_cid = int(w3.eth.chain_id)
+        except (TransactionRequestError, ModuleNetworkError):
+            with self._lock:
+                self._reset_connection_state()
+            raise
+        except Exception as exc:
+            with self._lock:
+                self._reset_connection_state()
+            raise RuntimeError(
+                "Failed to re-verify eth_chainId on the simulating RPC endpoint; "
+                f"withholding transaction ({sanitize_external_text(exc, max_len=160)})."
+            ) from exc
+
+        if live_cid != expected_chain_id or (
+            configured_chain_id is not None and live_cid != configured_chain_id
+        ):
+            with self._lock:
+                self._reset_connection_state()
+            raise TransactionRequestError(
+                "CHAIN_MISMATCH",
+                f"Simulating RPC network chain_id={live_cid} does not match expected "
+                f"network chain_id={configured_chain_id or expected_chain_id}.",
+            )
 
     def _bind_contracts(self, w3: Web3, addresses: dict[str, str] | None = None) -> dict[str, Any]:
         addr_map = addresses if addresses is not None else self._addresses
@@ -437,14 +627,45 @@ class CSMClient:
             )
         return contracts
 
-    def _connect_snapshot(self, exclude: set[str] | None = None) -> tuple[Web3, str, int]:
+    def _connect_snapshot(
+        self,
+        exclude: set[str] | None = None,
+        *,
+        verify_chain_id: bool = False,
+    ) -> tuple[Web3, str, int]:
         with self._lock:
+            configured_chain_id = parse_configured_chain_id()
             if (
                 self._w3 is not None
                 and self._active_rpc is not None
                 and self._chain_id is not None
                 and (not exclude or self._active_rpc not in exclude)
             ):
+                if configured_chain_id is not None and self._chain_id != configured_chain_id:
+                    cached_cid = self._chain_id
+                    self._reset_connection_state()
+                    raise TransactionRequestError(
+                        "CHAIN_MISMATCH",
+                        f"Connected RPC network chain_id={cached_cid} does not match "
+                        f"configured LIDO_CSM_CHAIN_ID={configured_chain_id}.",
+                    )
+                if verify_chain_id:
+                    live_chain_id = int(self._w3.eth.chain_id)
+                    if configured_chain_id is not None and live_chain_id != configured_chain_id:
+                        self._reset_connection_state()
+                        raise TransactionRequestError(
+                            "CHAIN_MISMATCH",
+                            f"Connected RPC network chain_id={live_chain_id} does not match "
+                            f"configured LIDO_CSM_CHAIN_ID={configured_chain_id}.",
+                        )
+                    if live_chain_id != self._chain_id:
+                        cached_cid = self._chain_id
+                        self._reset_connection_state()
+                        raise TransactionRequestError(
+                            "CHAIN_MISMATCH",
+                            f"Connected RPC network chain_id changed from {cached_cid} "
+                            f"to {live_chain_id}.",
+                        )
                 return self._w3, self._active_rpc, self._chain_id
 
             last_err: Exception | None = None
@@ -455,6 +676,13 @@ class CSMClient:
                     w3 = Web3(Web3.HTTPProvider(url, request_kwargs={"timeout": self._timeout}))
                     _ = w3.eth.block_number
                     detected_chain_id = int(w3.eth.chain_id)
+                    if configured_chain_id is not None and detected_chain_id != configured_chain_id:
+                        self._reset_connection_state()
+                        raise TransactionRequestError(
+                            "CHAIN_MISMATCH",
+                            f"Connected RPC network chain_id={detected_chain_id} does not match "
+                            f"configured LIDO_CSM_CHAIN_ID={configured_chain_id}.",
+                        )
                     if (
                         self._expected_chain_id is not None
                         and detected_chain_id != self._expected_chain_id
@@ -476,7 +704,7 @@ class CSMClient:
                     self._w3 = w3
                     self._active_rpc = url
                     return w3, url, detected_chain_id
-                except ModuleNetworkError:
+                except (ModuleNetworkError, TransactionRequestError):
                     raise
                 except Exception as exc:
                     last_err = exc
@@ -491,21 +719,50 @@ class CSMClient:
                 f"Last error: {sanitize_external_text(last_err)}"
             )
 
-    def _connect(self, exclude: set[str] | None = None) -> Web3:
-        w3, _url, _cid = self._connect_snapshot(exclude=exclude)
+    def _connect(
+        self,
+        exclude: set[str] | None = None,
+        *,
+        verify_chain_id: bool = True,
+    ) -> Web3:
+        w3, _url, _cid = self._connect_snapshot(
+            exclude=exclude,
+            verify_chain_id=verify_chain_id,
+        )
         return w3
 
     def _ensure_contracts_snapshot(
         self,
         exclude: set[str] | None = None,
+        *,
+        block_identifier: int | None = None,
+        block_guard: _BlockSnapshotGuard | None = None,
+        verify_chain_id: bool = False,
     ) -> tuple[Web3, dict[str, Any], str, int, dict[str, str]]:
         with self._lock:
-            w3, active_rpc, chain_id = self._connect_snapshot(exclude=exclude)
-            if self._contracts and self._addresses:
-                return w3, dict(self._contracts), active_rpc, chain_id, dict(self._addresses)
+            w3, active_rpc, chain_id = self._connect_snapshot(
+                exclude=exclude,
+                verify_chain_id=verify_chain_id,
+            )
+        if block_guard is not None:
+            block_guard.ensure_endpoint_matches(w3, active_rpc)
 
-            block_num = int(w3.eth.block_number)
-            csm_addr = Web3.to_checksum_address(self.csm_address)
+        with self._lock:
+            block_num = (
+                block_identifier if block_identifier is not None else int(w3.eth.block_number)
+            )
+            guard_hash = block_guard.block_hash if block_guard is not None else None
+            cache_key = (chain_id, active_rpc, block_num, guard_hash)
+            cached = self._contract_cache.get(cache_key)
+            if cached is not None:
+                self._contract_cache.move_to_end(cache_key)
+                contracts_c, addresses_c = cached
+                if self._active_rpc == active_rpc and self._chain_id == chain_id:
+                    self._addresses = dict(addresses_c)
+                    self._contracts = dict(contracts_c)
+                return w3, dict(contracts_c), active_rpc, chain_id, dict(addresses_c)
+
+            csm_addr = Web3.to_checksum_address(self._resolved_csm_address())
             csm = w3.eth.contract(address=csm_addr, abi=CSM_ABI)
             init_calls: list[tuple[str, bytes]] = [
                 (csm_addr, encode_contract_call(csm, "ACCOUNTING", [])),
@@ -536,8 +793,8 @@ class CSMClient:
             )
             steth_addr = Web3.to_checksum_address(abi_decode(["address"], init_res[4][1])[0])
 
-            addresses = {
-                "csm": self.csm_address,
+            addresses: dict[str, str] = {
+                "csm": csm_addr,
                 "accounting": accounting_addr,
                 "fee_distributor": fee_dist_addr,
                 "parameters_registry": params_addr,
@@ -545,12 +802,17 @@ class CSMClient:
                 "steth": steth_addr,
             }
             contracts = self._bind_contracts(w3, addresses)
-            self._addresses = addresses
-            self._contracts = contracts
+            if self._active_rpc == active_rpc and self._chain_id == chain_id:
+                self._contract_cache[cache_key] = (contracts, addresses)
+                self._contract_cache.move_to_end(cache_key)
+                while len(self._contract_cache) > _CONTRACT_CACHE_MAX_SIZE:
+                    self._contract_cache.popitem(last=False)
+                self._addresses = dict(addresses)
+                self._contracts = dict(contracts)
             return w3, dict(contracts), active_rpc, chain_id, dict(addresses)
 
     def _ensure_contracts(self) -> tuple[Web3, dict[str, Any]]:
-        w3, contracts, _rpc, _cid, _addrs = self._ensure_contracts_snapshot()
+        w3, contracts, _rpc, _cid, _addrs = self._ensure_contracts_snapshot(verify_chain_id=True)
         return w3, contracts
 
     def _failover_from(self, failed_rpc: str | None, excluded: set[str], exc: Exception) -> None:
@@ -571,37 +833,164 @@ class CSMClient:
             if self._active_rpc == target_rpc:
                 self._w3 = None
                 self._active_rpc = None
+                self._chain_id = None
                 self._contracts = {}
                 self._addresses = {}
                 self._connect_snapshot(exclude=excluded)
 
-    def _call_w3_with_failover(self, fn: Callable[[Web3, str, int], _T]) -> _T:
+    def _call_w3_with_failover(
+        self,
+        fn: Callable[[Web3, str, int], _T],
+        *,
+        verify_chain_id: bool = True,
+    ) -> _T:
         excluded: set[str] = set()
+        check_chain = verify_chain_id
         while True:
             used_rpc: str | None = None
             try:
-                w3, used_rpc, chain_id = self._connect_snapshot(exclude=excluded)
+                w3, used_rpc, chain_id = self._connect_snapshot(
+                    exclude=excluded,
+                    verify_chain_id=check_chain,
+                )
+                check_chain = False
                 return fn(w3, used_rpc, chain_id)
             except Exception as exc:
                 if _is_non_retryable(exc):
                     raise
                 self._failover_from(used_rpc, excluded, exc)
 
-    def _call_with_failover(self, fn: Callable[[Web3, dict[str, Any]], _T]) -> _T:
+    def _call_with_failover(
+        self,
+        fn: Callable[[Web3, dict[str, Any]], _T],
+        *,
+        block_identifier: int | None = None,
+        block_guard: _BlockSnapshotGuard | None = None,
+        verify_chain_id: bool = True,
+    ) -> _T:
         excluded: set[str] = set()
+        check_chain = verify_chain_id
         while True:
             used_rpc: str | None = None
             try:
                 with self._lock:
-                    _w3_pre, used_rpc, _cid_pre = self._connect_snapshot(exclude=excluded)
+                    _w3_pre, used_rpc, _cid_pre = self._connect_snapshot(
+                        exclude=excluded,
+                        verify_chain_id=check_chain,
+                    )
+                    check_chain = False
                 w3, contracts, used_rpc, _chain_id, _addrs = self._ensure_contracts_snapshot(
-                    exclude=excluded
+                    exclude=excluded,
+                    block_identifier=block_identifier,
+                    block_guard=block_guard,
+                    verify_chain_id=False,
                 )
                 return fn(w3, contracts)
             except Exception as exc:
                 if _is_non_retryable(exc):
                     raise
                 self._failover_from(used_rpc, excluded, exc)
+
+    def _call_at_single_block_ctx(
+        self,
+        fn: Callable[[_BlockCallContext], _T],
+        *,
+        block_identifier: int | None = None,
+        block_guard: _BlockSnapshotGuard | None = None,
+        verify_chain_id: bool = True,
+        allow_pruned_rebuild: bool = False,
+    ) -> _T:
+        """Resolve one concrete block per round and bind contract discovery + reads to it.
+
+        On a pruned/unavailable block error, failover retries remaining endpoints at the
+        same concrete block ``N``. Only when ``block_identifier is None``,
+        ``allow_pruned_rebuild=True``, and every endpoint has pruned ``N`` does it rebuild
+        at most once from a fresh concrete block ``N'`` (never falling back to ``"latest"``).
+        """
+        max_rounds = 2 if (block_identifier is None and allow_pruned_rebuild) else 1
+
+        for round_idx in range(max_rounds):
+            excluded: set[str] = set()
+            pinned_block: int | None = block_identifier
+            check_chain = True if round_idx > 0 else verify_chain_id
+            attempt_count = 0
+            all_attempts_pruned = True
+
+            while True:
+                used_rpc: str | None = None
+                try:
+                    with self._lock:
+                        w3_pre, used_rpc, _cid_pre = self._connect_snapshot(
+                            exclude=excluded,
+                            verify_chain_id=check_chain,
+                        )
+                        check_chain = False
+                    if pinned_block is None:
+                        pinned_block = int(w3_pre.eth.block_number)
+                    w3, contracts, used_rpc, chain_id, addrs = self._ensure_contracts_snapshot(
+                        exclude=excluded,
+                        block_identifier=pinned_block,
+                        block_guard=block_guard,
+                        verify_chain_id=False,
+                    )
+                    ctx = _BlockCallContext(
+                        w3=w3,
+                        contracts=contracts,
+                        block_number=pinned_block,
+                        chain_id=chain_id,
+                        active_rpc=used_rpc,
+                        addresses=dict(addrs),
+                    )
+                    return fn(ctx)
+                except Exception as exc:
+                    if _is_non_retryable(exc):
+                        raise
+                    attempt_count += 1
+                    if not _is_block_state_unavailable(exc):
+                        all_attempts_pruned = False
+                    try:
+                        self._failover_from(used_rpc, excluded, exc)
+                    except Exception as failover_exc:
+                        if _is_non_retryable(failover_exc):
+                            raise
+                        if failover_exc is not exc and not _is_block_state_unavailable(
+                            failover_exc
+                        ):
+                            all_attempts_pruned = False
+                        if (
+                            round_idx + 1 < max_rounds
+                            and block_identifier is None
+                            and attempt_count > 0
+                            and all_attempts_pruned
+                        ):
+                            logger.warning(
+                                "All RPC endpoints pruned block %s (%s); rebuilding once "
+                                "from a fresh concrete block.",
+                                pinned_block,
+                                sanitize_external_text(exc),
+                            )
+                            break
+                        raise
+
+        raise RuntimeError("Single-block RPC execution exhausted unexpectedly.")
+
+    def _call_at_single_block(
+        self,
+        fn: Callable[[Web3, dict[str, Any], int], _T],
+        *,
+        block_identifier: int | None = None,
+        block_guard: _BlockSnapshotGuard | None = None,
+        verify_chain_id: bool = True,
+        allow_pruned_rebuild: bool = False,
+    ) -> _T:
+        """Resolve one concrete block per attempt and bind contract discovery + reads to it."""
+        return self._call_at_single_block_ctx(
+            lambda ctx: fn(ctx.w3, ctx.contracts, ctx.block_number),
+            block_identifier=block_identifier,
+            block_guard=block_guard,
+            verify_chain_id=verify_chain_id,
+            allow_pruned_rebuild=allow_pruned_rebuild,
+        )
 
     def _fetch_staking_modules(
         self,
@@ -621,7 +1010,11 @@ class CSMClient:
                 )
             )
         except Exception as exc:
-            if _is_contract_revert(exc) or _is_block_state_unavailable(exc):
+            if (
+                _is_contract_revert(exc)
+                or _is_block_state_unavailable(exc)
+                or _is_non_retryable(exc)
+            ):
                 raise
             # Older StakingRouter v2/v3 returns 13-field tuples instead of 15-field v4 tuples.
             sr_legacy = w3.eth.contract(
@@ -652,7 +1045,8 @@ class CSMClient:
         return self._call_w3_with_failover(
             lambda w3, _rpc, chain_id: self._verify_targets_at(
                 w3, chain_id, int(w3.eth.block_number), require_accounting=require_accounting
-            )
+            ),
+            verify_chain_id=True,
         )
 
     def _verify_targets_at(
@@ -669,7 +1063,8 @@ class CSMClient:
         )
         raw_modules = self._fetch_staking_modules(w3, sr_addr, block_number)
 
-        target_lower = self.csm_address.lower()
+        csm_addr = self._resolved_csm_address()
+        target_lower = csm_addr.lower()
         matched_id: int | None = None
         matched_name: str | None = None
         for raw in raw_modules:
@@ -681,19 +1076,19 @@ class CSMClient:
 
         if matched_id is None:
             raise _NonRetryableValidationError(
-                f"Target contract {self.csm_address} is NOT a registered StakingRouter module "
+                f"Target contract {csm_addr} is NOT a registered StakingRouter module "
                 f"under pinned LidoLocator {locator_addr} (chain_id={chain_id}, "
                 f"staking_router={sr_addr}, block={block_number}). "
                 "Refusing to prepare transaction."
             )
 
-        csm = w3.eth.contract(address=Web3.to_checksum_address(self.csm_address), abi=CSM_ABI)
+        csm = w3.eth.contract(address=Web3.to_checksum_address(csm_addr), abi=CSM_ABI)
         accounting_addr = Web3.to_checksum_address(
             csm.functions.ACCOUNTING().call(block_identifier=block_number)
         )
         if require_accounting and is_zero_address(accounting_addr):
             raise _NonRetryableValidationError(
-                f"Pinned CSModule {self.csm_address} returned zero ACCOUNTING() address "
+                f"Pinned CSModule {csm_addr} returned zero ACCOUNTING() address "
                 f"at block {block_number}."
             )
         steth_addr = Web3.to_checksum_address(
@@ -707,7 +1102,7 @@ class CSMClient:
             "staking_router": sr_addr,
             "staking_module_id": matched_id,
             "staking_module_name": matched_name,
-            "csm_address": self.csm_address,
+            "csm_address": csm_addr,
             "accounting_address": accounting_addr,
             "steth_address": steth_addr,
         }
@@ -719,13 +1114,14 @@ class CSMClient:
             block_number = int(w3.eth.block_number)
             block_hash = Web3.to_hex(w3.eth.get_block(block_number)["hash"])
             target = self._verify_targets_at(w3, chain_id, block_number, require_accounting=True)
-            csm = w3.eth.contract(address=Web3.to_checksum_address(self.csm_address), abi=CSM_ABI)
+            csm_addr = target["csm_address"]
+            csm = w3.eth.contract(address=Web3.to_checksum_address(csm_addr), abi=CSM_ABI)
             fee_distributor = Web3.to_checksum_address(
                 csm.functions.FEE_DISTRIBUTOR().call(block_identifier=block_number)
             )
             if is_zero_address(fee_distributor):
                 raise _NonRetryableValidationError(
-                    f"Pinned CSModule {self.csm_address} returned zero FEE_DISTRIBUTOR() "
+                    f"Pinned CSModule {csm_addr} returned zero FEE_DISTRIBUTOR() "
                     f"at block {block_number}."
                 )
             target.update(block_hash=block_hash, fee_distributor_address=fee_distributor)
@@ -742,6 +1138,18 @@ class CSMClient:
             if Web3.to_hex(w3.eth.get_block(block_number)["hash"]) != block_hash:
                 raise RuntimeError(
                     "Claim snapshot block changed during preparation; retry request."
+                )
+            live_chain_id = int(w3.eth.chain_id)
+            configured_chain_id = parse_configured_chain_id()
+            if live_chain_id != chain_id or (
+                configured_chain_id is not None and live_chain_id != configured_chain_id
+            ):
+                with self._lock:
+                    self._reset_connection_state()
+                raise TransactionRequestError(
+                    "CHAIN_MISMATCH",
+                    f"Connected RPC network chain_id={live_chain_id} changed during claim "
+                    f"preparation (expected {configured_chain_id or chain_id}).",
                 )
             return result
 
@@ -762,7 +1170,7 @@ class CSMClient:
                     raise
             raise RuntimeError("Claim snapshot preparation failed unexpectedly.")
 
-        return self._call_w3_with_failover(_prepare)
+        return self._call_w3_with_failover(_prepare, verify_chain_id=True)
 
     def get_custom_rewards_claimer(
         self,
@@ -772,30 +1180,30 @@ class CSMClient:
         _snapshot: _ClaimSnapshot | None = None,
     ) -> str | None:
         """Return the custom rewards claimer address for *node_operator_id*, or None if unset."""
-        read = self._call_with_failover if _snapshot is None else _snapshot.read
-        if _snapshot is not None:
-            block_identifier = _snapshot.block_number
         op_id = _validate_non_negative_int(node_operator_id, "node_operator_id")
 
-        def _fetch(_w3: Web3, contracts: dict[str, Any]) -> str | None:
+        def _fetch(_w3: Web3, contracts: dict[str, Any], resolved_block: int) -> str | None:
             acc = contracts["accounting"]
-
-            def _call(blk: int | str) -> str | None:
-                try:
-                    claimer = Web3.to_checksum_address(
-                        acc.functions.getCustomRewardsClaimer(op_id).call(block_identifier=blk)
+            try:
+                claimer = Web3.to_checksum_address(
+                    acc.functions.getCustomRewardsClaimer(op_id).call(
+                        block_identifier=resolved_block
                     )
-                    return None if is_zero_address(claimer) else claimer
-                except Exception as exc:
-                    if _is_contract_revert(exc):
-                        return None
-                    raise
+                )
+                return None if is_zero_address(claimer) else claimer
+            except Exception as exc:
+                if _is_contract_revert(exc):
+                    return None
+                raise
 
-            if _snapshot is not None:
-                return _call(_snapshot.block_number)
-            return _call_pinned_or_latest(_call, block_identifier)
-
-        return read(_fetch)
+        if _snapshot is not None:
+            return _snapshot.read(lambda w3, c: _fetch(w3, c, _snapshot.block_number))
+        return self._call_at_single_block(
+            _fetch,
+            block_identifier=block_identifier,
+            verify_chain_id=True,
+            allow_pruned_rebuild=True,
+        )
 
     def round_trip_steth_shares_wei(
         self,
@@ -805,27 +1213,51 @@ class CSMClient:
         _snapshot: _ClaimSnapshot | None = None,
     ) -> int:
         """Compute ``stETH.getPooledEthByShares(stETH.getSharesByPooledEth(steth_wei))``."""
-        read = self._call_with_failover if _snapshot is None else _snapshot.read
-        if _snapshot is not None:
-            block_identifier = _snapshot.block_number
         wei_val = _validate_non_negative_int(steth_wei, "steth_wei")
         if wei_val == 0:
+            parse_configured_chain_id()
             return 0
 
-        def _fetch(_w3: Web3, contracts: dict[str, Any]) -> int:
+        def _fetch(_w3: Web3, contracts: dict[str, Any], resolved_block: int) -> int:
             steth = contracts["steth"]
+            shares = int(
+                steth.functions.getSharesByPooledEth(wei_val).call(block_identifier=resolved_block)
+            )
+            return self._shares_to_wei(steth, shares, block_identifier=resolved_block)
 
-            def _call(blk: int | str) -> int:
-                shares = int(
-                    steth.functions.getSharesByPooledEth(wei_val).call(block_identifier=blk)
+        if _snapshot is not None:
+            return _snapshot.read(lambda w3, c: _fetch(w3, c, _snapshot.block_number))
+        return self._call_at_single_block(
+            _fetch,
+            block_identifier=block_identifier,
+            verify_chain_id=True,
+            allow_pruned_rebuild=True,
+        )
+
+    def _eth_call_on_bound_w3(
+        self,
+        tx_params: dict[str, Any],
+        block_identifier: int | str = "latest",
+        state_override: dict[str, Any] | None = None,
+        *,
+        verify_chain_id: bool = True,
+    ) -> tuple[bytes, Web3]:
+        """Execute a read-only ``eth_call`` and return ``(bytes, exact_w3_used)``."""
+
+        def _exec(w3: Web3, _rpc: str, _cid: int) -> tuple[bytes, Web3]:
+            if state_override is not None:
+                raw = bytes(
+                    w3.eth.call(
+                        cast(Any, tx_params),
+                        cast(Any, block_identifier),
+                        cast(Any, state_override),
+                    )
                 )
-                return self._shares_to_wei(steth, shares, block_identifier=blk)
+            else:
+                raw = bytes(w3.eth.call(cast(Any, tx_params), cast(Any, block_identifier)))
+            return raw, w3
 
-            if _snapshot is not None:
-                return _call(_snapshot.block_number)
-            return _call_pinned_or_latest(_call, block_identifier)
-
-        return read(_fetch)
+        return self._call_w3_with_failover(_exec, verify_chain_id=verify_chain_id)
 
     def eth_call(
         self,
@@ -834,19 +1266,13 @@ class CSMClient:
         state_override: dict[str, Any] | None = None,
     ) -> bytes:
         """Execute a read-only ``eth_call`` with automatic RPC failover (never retries reverts)."""
-
-        def _exec(w3: Web3, _contracts: dict[str, Any]) -> bytes:
-            if state_override is not None:
-                return bytes(
-                    w3.eth.call(
-                        cast(Any, tx_params),
-                        cast(Any, block_identifier),
-                        cast(Any, state_override),
-                    )
-                )
-            return bytes(w3.eth.call(cast(Any, tx_params), cast(Any, block_identifier)))
-
-        return self._call_with_failover(_exec)
+        raw, _w3 = self._eth_call_on_bound_w3(
+            tx_params,
+            block_identifier=block_identifier,
+            state_override=state_override,
+            verify_chain_id=True,
+        )
+        return raw
 
     def _shares_to_wei(
         self,
@@ -865,19 +1291,21 @@ class CSMClient:
     def get_csm_module_summary(self) -> dict[str, Any]:
         """Fetch protocol-level summary for the configured CSM module."""
 
-        def _fetch(w3: Web3, contracts: dict[str, Any]) -> dict[str, Any]:
+        def _fetch(ctx: _BlockCallContext) -> dict[str, Any]:
+            w3 = ctx.w3
+            contracts = ctx.contracts
+            block_number = ctx.block_number
             csm = contracts["csm"]
             acc = contracts["accounting"]
             fd = contracts["fee_distributor"]
             steth = contracts["steth"]
             params_reg = contracts.get("parameters_registry")
 
-            block_number = int(w3.eth.block_number)
-            csm_addr = self._addresses["csm"]
-            acc_addr = self._addresses["accounting"]
-            fd_addr = self._addresses["fee_distributor"]
-            steth_addr = self._addresses["steth"]
-            params_addr = self._addresses.get("parameters_registry")
+            csm_addr = csm.address
+            acc_addr = acc.address
+            fd_addr = fd.address
+            steth_addr = steth.address
+            params_addr = params_reg.address if params_reg is not None else None
 
             # Batch 1: atomic module, accounting, fee distributor, priority & top-up queue reads.
             batch1: list[tuple[str, bytes]] = [
@@ -1022,12 +1450,12 @@ class CSMClient:
 
             summary: dict[str, Any] = {
                 "module": self._module_id(),
-                "chain_id": self._get_chain_id(w3),
+                "chain_id": ctx.chain_id,
                 "block_number": block_number,
-                "rpc_endpoint": redact_url(self._active_rpc),
+                "rpc_endpoint": redact_url(ctx.active_rpc),
                 "module_type": module_type,
                 "initialized_version": initialized_version,
-                "contracts": dict(self._addresses),
+                "contracts": dict(ctx.addresses),
                 "node_operators_count": node_operators_count,
                 "active_node_operators_count": active_node_operators_count,
                 "validators": {
@@ -1054,7 +1482,7 @@ class CSMClient:
                 summary["top_up_queue"] = top_up_queue
             return summary
 
-        return self._call_with_failover(_fetch)
+        return self._call_at_single_block_ctx(_fetch, verify_chain_id=True)
 
     def get_node_operator_health(
         self,
@@ -1062,22 +1490,22 @@ class CSMClient:
         *,
         block_identifier: int | None = None,
         _snapshot: _ClaimSnapshot | None = None,
+        _block_guard: _BlockSnapshotGuard | None = None,
+        _verify_chain_id: bool = True,
     ) -> dict[str, Any]:
         """Fetch atomic on-chain health, bond, keys, and lock state for a node operator."""
-        read = self._call_with_failover if _snapshot is None else _snapshot.read
         if _snapshot is not None:
             block_identifier = _snapshot.block_number
         op_id = _validate_non_negative_int(node_operator_id, "node_operator_id")
 
-        def _fetch(w3: Web3, contracts: dict[str, Any]) -> dict[str, Any]:
+        def _fetch(
+            w3: Web3, contracts: dict[str, Any], block_number: int, chain_id: int
+        ) -> dict[str, Any]:
             csm = contracts["csm"]
             acc = contracts["accounting"]
             fd = contracts["fee_distributor"]
             steth = contracts["steth"]
 
-            block_number = (
-                block_identifier if block_identifier is not None else int(w3.eth.block_number)
-            )
             total_ops = int(
                 csm.functions.getNodeOperatorsCount().call(block_identifier=block_number)
             )
@@ -1178,7 +1606,7 @@ class CSMClient:
 
             return {
                 "module": self._module_id(),
-                "chain_id": self._get_chain_id(w3),
+                "chain_id": chain_id,
                 "node_operator_id": op_id,
                 "block_number": block_number,
                 "bond_curve_id": curve_id,
@@ -1242,7 +1670,17 @@ class CSMClient:
                 },
             }
 
-        return read(_fetch)
+        if _snapshot is not None:
+            snapshot_chain_id = int(_snapshot.target["chain_id"])
+            return _snapshot.read(
+                lambda w3, c: _fetch(w3, c, _snapshot.block_number, snapshot_chain_id)
+            )
+        return self._call_at_single_block_ctx(
+            lambda ctx: _fetch(ctx.w3, ctx.contracts, ctx.block_number, ctx.chain_id),
+            block_identifier=block_identifier,
+            block_guard=_block_guard,
+            verify_chain_id=_verify_chain_id,
+        )
 
     def estimate_next_keys_bond(
         self,
@@ -1253,11 +1691,12 @@ class CSMClient:
         op_id = _validate_non_negative_int(node_operator_id, "node_operator_id")
         add_keys = _validate_bounded_int(additional_keys, "additional_keys", 1, 100)
 
-        def _fetch(w3: Web3, contracts: dict[str, Any]) -> dict[str, Any]:
+        def _fetch(ctx: _BlockCallContext) -> dict[str, Any]:
+            contracts = ctx.contracts
+            block_number = ctx.block_number
             csm = contracts["csm"]
             acc = contracts["accounting"]
 
-            block_number = int(w3.eth.block_number)
             total_ops = int(
                 csm.functions.getNodeOperatorsCount().call(block_identifier=block_number)
             )
@@ -1278,7 +1717,7 @@ class CSMClient:
 
             return {
                 "module": self._module_id(),
-                "chain_id": self._get_chain_id(w3),
+                "chain_id": ctx.chain_id,
                 "node_operator_id": op_id,
                 "additional_keys": add_keys,
                 "bond_curve_id": curve_id,
@@ -1292,7 +1731,7 @@ class CSMClient:
                 "current_excess_or_deficit_wei": str(excess_or_deficit_wei),
             }
 
-        return self._call_with_failover(_fetch)
+        return self._call_at_single_block_ctx(_fetch, verify_chain_id=True)
 
     def find_node_operators_by_address(
         self,
@@ -1301,6 +1740,8 @@ class CSMClient:
         start_id: int = 0,
         *,
         block_identifier: int | None = None,
+        _block_guard: _BlockSnapshotGuard | None = None,
+        _verify_chain_id: bool = True,
     ) -> dict[str, Any]:
         """Scan node operators via Multicall3 to find all IDs linked to *address*."""
         if not isinstance(address, str) or not Web3.is_address(address):
@@ -1309,18 +1750,18 @@ class CSMClient:
         start = _validate_non_negative_int(start_id, "start_id")
         scan_limit = _validate_bounded_int(max_scan, "max_scan", 1, 2000)
 
-        def _fetch(w3: Web3, contracts: dict[str, Any]) -> dict[str, Any]:
+        def _fetch(ctx: _BlockCallContext) -> dict[str, Any]:
+            w3 = ctx.w3
+            contracts = ctx.contracts
+            block_number = ctx.block_number
             csm = contracts["csm"]
-            block_number = (
-                block_identifier if block_identifier is not None else int(w3.eth.block_number)
-            )
             total_ops = int(
                 csm.functions.getNodeOperatorsCount().call(block_identifier=block_number)
             )
             end_id = min(total_ops, start + scan_limit)
             op_ids = list(range(start, end_id)) if start < end_id else []
 
-            csm_addr = self._addresses.get("csm", self.csm_address)
+            csm_addr = csm.address
             calls = [
                 (csm_addr, encode_contract_call(csm, "getNodeOperator", [op_id]))
                 for op_id in op_ids
@@ -1367,7 +1808,7 @@ class CSMClient:
             has_more = end_id < total_ops
             return {
                 "module": self._module_id(),
-                "chain_id": self._get_chain_id(w3),
+                "chain_id": ctx.chain_id,
                 "block_number": block_number,
                 "address": target_addr,
                 "start_id": start,
@@ -1381,7 +1822,12 @@ class CSMClient:
                 "matches": matches,
             }
 
-        return self._call_with_failover(_fetch)
+        return self._call_at_single_block_ctx(
+            _fetch,
+            block_identifier=block_identifier,
+            block_guard=_block_guard,
+            verify_chain_id=_verify_chain_id,
+        )
 
     def scan_at_risk_operators(
         self,
@@ -1394,18 +1840,20 @@ class CSMClient:
         start = _validate_non_negative_int(start_id, "start_id")
         scan_limit = _validate_bounded_int(max_scan, "max_scan", 1, 500)
 
-        def _fetch(w3: Web3, contracts: dict[str, Any]) -> dict[str, Any]:
+        def _fetch(ctx: _BlockCallContext) -> dict[str, Any]:
+            w3 = ctx.w3
+            contracts = ctx.contracts
+            block_number = ctx.block_number
             csm = contracts["csm"]
             acc = contracts["accounting"]
-            block_number = int(w3.eth.block_number)
             total_ops = int(
                 csm.functions.getNodeOperatorsCount().call(block_identifier=block_number)
             )
             end_id = min(total_ops, start + scan_limit)
             op_ids = list(range(start, end_id)) if start < end_id else []
 
-            csm_addr = self._addresses.get("csm", self.csm_address)
-            acc_addr = self._addresses.get("accounting", acc.address)
+            csm_addr = csm.address
+            acc_addr = acc.address
 
             calls: list[tuple[str, bytes]] = []
             for op_id in op_ids:
@@ -1511,7 +1959,7 @@ class CSMClient:
             has_more = end_id < total_ops
             return {
                 "module": self._module_id(),
-                "chain_id": self._get_chain_id(w3),
+                "chain_id": ctx.chain_id,
                 "block_number": block_number,
                 "start_id": start,
                 "scanned_operators": len(op_ids),
@@ -1524,30 +1972,32 @@ class CSMClient:
                 "at_risk_operators": at_risk[:limit_val],
             }
 
-        return self._call_with_failover(_fetch)
+        return self._call_at_single_block_ctx(_fetch, verify_chain_id=True)
 
     def get_unclaimed_rewards_proof(
         self,
         node_operator_id: int,
         *,
         block_identifier: int | None = None,
+        allow_latest_fallback: bool = True,
         _snapshot: _ClaimSnapshot | None = None,
+        _block_guard: _BlockSnapshotGuard | None = None,
+        _verify_chain_id: bool = True,
     ) -> dict[str, Any]:
         """Fetch IPFS Merkle proof, verify on-chain root, and compute net claimable rewards."""
-        read = self._call_with_failover if _snapshot is None else _snapshot.read
         if _snapshot is not None:
             block_identifier = _snapshot.block_number
+
         op_id = _validate_non_negative_int(node_operator_id, "node_operator_id")
 
-        def _fetch_onchain_base(w3: Web3, contracts: dict[str, Any]) -> dict[str, Any]:
+        def _fetch_onchain_base(
+            w3: Web3, contracts: dict[str, Any], block_number: int, chain_id: int
+        ) -> dict[str, Any]:
             csm = contracts["csm"]
             acc = contracts["accounting"]
             fd = contracts["fee_distributor"]
             steth = contracts["steth"]
 
-            block_number = (
-                block_identifier if block_identifier is not None else int(w3.eth.block_number)
-            )
             csm_addr = csm.address
             acc_addr = acc.address
             fd_addr = fd.address
@@ -1591,7 +2041,7 @@ class CSMClient:
                 steth, claimable_bond_shares, block_identifier=block_number
             )
             return {
-                "chain_id": self._get_chain_id(w3),
+                "chain_id": chain_id,
                 "block_number": block_number,
                 "tree_cid": tree_cid,
                 "onchain_root": onchain_root,
@@ -1602,14 +2052,50 @@ class CSMClient:
                 "has_splits": has_splits,
             }
 
-        base = read(_fetch_onchain_base)
+        if _snapshot is not None:
+            snapshot_chain_id = int(_snapshot.target["chain_id"])
+            base = _snapshot.read(
+                lambda w3, c: _fetch_onchain_base(w3, c, _snapshot.block_number, snapshot_chain_id)
+            )
+        else:
+            base = self._call_at_single_block_ctx(
+                lambda ctx: _fetch_onchain_base(
+                    ctx.w3, ctx.contracts, ctx.block_number, ctx.chain_id
+                ),
+                block_identifier=block_identifier,
+                block_guard=_block_guard,
+                verify_chain_id=_verify_chain_id,
+            )
         pinned_block: int = base["block_number"]
         tree_cid: str = base["tree_cid"]
+
+        def read(fn: Callable[[Web3, dict[str, Any]], _T]) -> _T:
+            if _snapshot is not None:
+                return _snapshot.read(fn)
+
+            def _checked(ctx: _BlockCallContext) -> _T:
+                expected_cid = int(base["chain_id"])
+                if ctx.chain_id != expected_cid:
+                    with self._lock:
+                        self._reset_connection_state()
+                    raise TransactionRequestError(
+                        "CHAIN_MISMATCH",
+                        f"Connected RPC network chain_id={ctx.chain_id} changed during "
+                        f"rewards proof read (expected {expected_cid}).",
+                    )
+                return fn(ctx.w3, ctx.contracts)
+
+            return self._call_at_single_block_ctx(
+                _checked,
+                block_identifier=pinned_block,
+                block_guard=_block_guard,
+                verify_chain_id=True,
+            )
 
         def _at_proof_block(
             call: Callable[[int | str], _T], *, before_latest: Callable[[], None] | None = None
         ) -> _T:
-            if _snapshot is not None:
+            if _snapshot is not None or not allow_latest_fallback:
                 return call(pinned_block)
             return _call_pinned_or_latest(call, pinned_block, before_latest=before_latest)
 
@@ -1640,6 +2126,11 @@ class CSMClient:
         else:
             tree_cid = validate_cid(tree_cid)
             tree_data = fetch_merkle_tree_json(tree_cid, expected_root=onchain_root)
+            if _snapshot is not None:
+                self._verify_live_chain_id_on_w3(
+                    _snapshot.w3,
+                    expected_chain_id=int(_snapshot.target["chain_id"]),
+                )
             proof_info = extract_oz_merkle_proof(tree_data, op_id, expected_root=onchain_root)
             root_verified_onchain = True
             found_in_tree = bool(proof_info["found"])
@@ -1808,12 +2299,14 @@ class CSMClient:
         if node_operator_id is not None:
             op_id = _validate_non_negative_int(node_operator_id, "node_operator_id")
 
-        def _fetch(w3: Web3, contracts: dict[str, Any]) -> dict[str, Any]:
-            block_num = int(w3.eth.block_number)
-            chain_id = self._get_chain_id(w3)
+        def _fetch(ctx: _BlockCallContext) -> dict[str, Any]:
+            w3 = ctx.w3
+            contracts = ctx.contracts
+            block_num = ctx.block_number
+            chain_id = ctx.chain_id
             steth = contracts["steth"]
             csm = contracts["csm"]
-            csm_addr_lower = self.csm_address.lower()
+            csm_addr_lower = csm.address.lower()
 
             if (
                 chain_id in PINNED_LIDO_LOCATORS
@@ -1950,8 +2443,8 @@ class CSMClient:
                 "chain_id": chain_id,
                 "block_number": block_num,
                 "contracts": {
-                    "csm": self.csm_address,
-                    "steth": self._addresses["steth"],
+                    "csm": csm.address,
+                    "steth": steth.address,
                     "lido_locator": locator_addr,
                     "staking_router": sr_addr,
                     "withdrawal_queue": wq_addr,
@@ -1974,11 +2467,23 @@ class CSMClient:
                 },
             }
 
-        data = self._call_with_failover(_fetch)
+        data = self._call_at_single_block_ctx(_fetch, verify_chain_id=True)
         operator_summary: dict[str, Any] | None = None
         if op_id is not None:
             # A newer operator snapshot cannot explain the state of an older queue.
-            health = self.get_node_operator_health(op_id, block_identifier=data["block_number"])
+            health = self.get_node_operator_health(
+                op_id,
+                block_identifier=data["block_number"],
+                _verify_chain_id=True,
+            )
+            if int(health["chain_id"]) != int(data["chain_id"]):
+                with self._lock:
+                    self._reset_connection_state()
+                raise TransactionRequestError(
+                    "CHAIN_MISMATCH",
+                    f"Connected RPC network chain_id={health['chain_id']} changed during "
+                    f"deposit queue diagnosis (expected {data['chain_id']}).",
+                )
             operator_summary = {
                 "node_operator_id": op_id,
                 "block_number": health["block_number"],

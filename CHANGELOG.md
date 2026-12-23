@@ -4,6 +4,18 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Each
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-22
+
+### Added
+
+- **`LIDO_CSM_CHAIN_ID` fail-closed network lock**: strictly parses a positive ASCII decimal integer (0-RPC `INVALID_CHAIN_ID` on malformed values), enforces 4-way consistency across `LIDO_CSM_CHAIN_ID`, `expected_chain_id`, connected RPC `eth_chainId`, and `LIDO_CSM_OPERATOR_SCOPES` intersection, and isolates the `CSMClient` cache by configured chain ID.
+- **Claim review parity inside `ledger_verification`**: `prepare_claim_rewards_tx` now includes `claim_mode`, `claim_all`, `amount_unit`, `amount_param_wei`, `requested_display`, `estimated_claim_wei`, `estimated_claim_display`, and `amount_basis_note` directly inside `ledger_verification` without altering calldata, Safe batch checksums, or `cast` commands.
+
+### Changed
+
+- **Cross-module single-block portfolio snapshots**: `get_operator_portfolio` now locks one `(block_number, block_hash)` atomically via `eth_getBlockByNumber("latest")` across all modules (`0x01` and `0x02`), disables `'latest'` fallback for portfolio reward reads (`allow_latest_fallback=False`), verifies the block hash at the end of the run to flag reorgs, surfaces top-level `block_number` / `block_hash`, and prints `Snapshot Block` and `Snapshot Block Hash` in Markdown/text health briefs.
+- Updated MCP server instructions to prompt clients to present `claim_all`, `amount_param_wei`, and `estimated_claim_display` alongside target/Merkle block numbers in claim reviews.
+
 ## [0.5.0] - 2026-12-21
 
 ### Added
@@ -80,7 +92,8 @@ See the [0.4.0 security notes](docs/v0.4.0-security-hardening.md).
 
 - Published the CLI and MCP server for the `0x01` and `0x02` CSM modules.
 
-[Unreleased]: https://github.com/kannon007/lido-csm-mcp/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/kannon007/lido-csm-mcp/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/kannon007/lido-csm-mcp/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/kannon007/lido-csm-mcp/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/kannon007/lido-csm-mcp/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/kannon007/lido-csm-mcp/compare/v0.4.0...v0.4.1

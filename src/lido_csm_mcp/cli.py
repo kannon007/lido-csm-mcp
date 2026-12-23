@@ -215,6 +215,10 @@ def _run_cli(args: argparse.Namespace) -> dict[str, Any]:
             "(pass --mode full or set LIDO_CSM_MODE=full to enable)."
         )
 
+    from .security import parse_configured_chain_id
+
+    parse_configured_chain_id()
+
     params: list[str] = list(args.params or [])
 
     if args.cli == "portfolio":
@@ -431,7 +435,23 @@ def main(argv: list[str] | None = None) -> None:
             "--modules, --operators, --no-rewards, and --format apply only to --cli portfolio"
         )
     if args.cli:
-        result = _run_cli(args)
+        from .security import TransactionRequestError
+
+        try:
+            result = _run_cli(args)
+        except TransactionRequestError as exc:
+            if args.cli in PART2_CLI_COMMANDS:
+                from .ops_builder import withheld
+
+                print(
+                    json.dumps(
+                        withheld(exc.status, str(exc)),
+                        indent=2,
+                        ensure_ascii=False,
+                    )
+                )
+            sys.stderr.write(f"Error: {exc.status}: {exc}\n")
+            raise SystemExit(1) from None
         if args.cli == "portfolio" and args.output_format in ("markdown", "text"):
             brief = result.get("health_brief")
             if isinstance(brief, str):
@@ -447,10 +467,14 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(1)
         return
 
-    from .security import parse_allowed_operator_ids
+    from .security import TransactionRequestError, parse_allowed_operator_ids
     from .server import create_mcp_server
 
-    allowed_ids = parse_allowed_operator_ids(args.allowed_operators)
-    warnings.showwarning = _stderr_showwarning
-    server = create_mcp_server(args.mode, allowed_operator_ids=allowed_ids)
+    try:
+        allowed_ids = parse_allowed_operator_ids(args.allowed_operators)
+        warnings.showwarning = _stderr_showwarning
+        server = create_mcp_server(args.mode, allowed_operator_ids=allowed_ids)
+    except TransactionRequestError as exc:
+        sys.stderr.write(f"Error: {exc.status}: {exc}\n")
+        raise SystemExit(1) from None
     server.run(transport="stdio")

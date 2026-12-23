@@ -19,6 +19,10 @@ PINNED_LIDO_LOCATORS: dict[int, str] = {
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _WHITESPACE_RE = re.compile(r"\s+")
 _SAFE_LABEL_RE = re.compile(r"[^A-Za-z0-9 _.:/()#-]")
+_POSITIVE_ASCII_INT_RE = re.compile(r"\A[1-9][0-9]*\Z", re.ASCII)
+_UINT256_MAX = (1 << 256) - 1
+_UINT256_MAX_DEC_LEN = len(str(_UINT256_MAX))
+_UNSET: Any = object()
 
 
 def resolve_pinned_lido_locator(chain_id: int) -> str:
@@ -145,6 +149,34 @@ class TransactionRequestError(ValueError):
     def __init__(self, status: str, message: str) -> None:
         super().__init__(message)
         self.status = status
+
+
+def parse_configured_chain_id(raw: object = _UNSET) -> int | None:
+    """Parse the optional ``LIDO_CSM_CHAIN_ID`` fail-closed network lock.
+
+    Returns ``None`` when unset. Rejects empty strings, whitespace, signs,
+    leading zeros, non-decimal/non-ASCII digits, booleans, non-strings, and
+    values above ``UINT256_MAX`` with ``TransactionRequestError("INVALID_CHAIN_ID", ...)``.
+    """
+    source = os.environ.get("LIDO_CSM_CHAIN_ID") if raw is _UNSET else raw
+    if source is None:
+        return None
+    if (
+        not isinstance(source, str)
+        or len(source) > _UINT256_MAX_DEC_LEN
+        or not _POSITIVE_ASCII_INT_RE.fullmatch(source)
+    ):
+        raise TransactionRequestError(
+            "INVALID_CHAIN_ID",
+            "LIDO_CSM_CHAIN_ID must be a positive ASCII decimal integer (e.g. 1 or 560048).",
+        )
+    chain_id = int(source)
+    if chain_id > _UINT256_MAX:
+        raise TransactionRequestError(
+            "INVALID_CHAIN_ID",
+            "LIDO_CSM_CHAIN_ID must be a positive ASCII decimal integer (e.g. 1 or 560048).",
+        )
+    return chain_id
 
 
 def enforce_allowed_operator_id(

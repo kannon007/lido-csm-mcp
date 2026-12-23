@@ -10,8 +10,8 @@ For commands and example output, see the [operator FAQ](operator-faq.md). For th
 
 1. [`cli.py`](../src/lido_csm_mcp/cli.py) parses a one-shot command or starts the [MCP server](../src/lido_csm_mcp/server.py). The CLI prints JSON (or a rendered Markdown/text brief for `--cli portfolio --format markdown|text`). The server reserves stdout for JSON-RPC and sends diagnostics to stderr.
 2. [`_runtime.py`](../src/lido_csm_mcp/_runtime.py) resolves the mode. Read-only mode exposes eight inspection tools and rejects CLI transaction commands before initializing a client. Full mode adds three MCP builders (11 tools total).
-3. [`client.py`](../src/lido_csm_mcp/client.py) resolves the network and module, reads contracts and decodes results using [`abi.py`](../src/lido_csm_mcp/abi.py). The server caches up to 16 clients by module reference and RPC configuration.
-4. [`portfolio.py`](../src/lido_csm_mcp/portfolio.py) aggregates read-only health, keys, bond, locked bond (ETH wei), bond debt, and dual-unit claimable rewards across modules (`0x01`/`0x02`) up to a hard cap of 20 operators, enforcing same-chain isolation, non-offsetting shortfall accounting, partial-failure transparency, and a zero-dependency 5-section health brief.
+3. [`client.py`](../src/lido_csm_mcp/client.py) resolves the network and module, enforces any configured `LIDO_CSM_CHAIN_ID` fail-closed network lock before resolving aliases or caching connections, reads contracts and decodes results using [`abi.py`](../src/lido_csm_mcp/abi.py). The server caches up to 16 clients by module reference, RPC URL, and configured chain ID.
+4. [`portfolio.py`](../src/lido_csm_mcp/portfolio.py) aggregates read-only health, keys, bond, locked bond (ETH wei), bond debt, and dual-unit claimable rewards across modules (`0x01`/`0x02`) up to a hard cap of 20 operators. It locks a single `(block_number, block_hash)` atomically via `eth_getBlockByNumber("latest")` across all modules (without coupling to `LidoLocator`), passes `allow_latest_fallback=False` to reward reads, rechecks the pinned block hash after all reads to flag reorgs, enforces same-chain isolation and non-offsetting shortfall accounting, and renders a zero-dependency 5-section health brief.
 5. Read-only requests return observations and explanations. Transaction requests pass through [`ops_builder.py`](../src/lido_csm_mcp/ops_builder.py), which checks scope, verifies targets and simulates the proposed call before returning transaction data.
 
 <a name="0x01-vs-0x02-csm-v3-contract-auto-discovery"></a>
@@ -20,7 +20,7 @@ For commands and example output, see the [operator FAQ](operator-faq.md). For th
 
 A node operator ID identifies an operator within a specific chain and module. MCP requests that take an operator ID require an explicit module or `LIDO_CSM_ADDRESS`. The CLI defaults to `0x01`.
 
-The client resolves `0x01` and `0x02` after reading the chain ID from the connected RPC. It rejects a known Mainnet module address on Hoodi and vice versa. Other networks require a full module address. The standalone Python address helper defaults to Mainnet.
+The client resolves `0x01` and `0x02` after reading the chain ID from the connected RPC. When `LIDO_CSM_CHAIN_ID` is configured, it is strictly validated as a positive ASCII decimal integer at startup/entry (0-RPC `INVALID_CHAIN_ID` on malformed values) and checked against `expected_chain_id`, the connected RPC `eth_chainId` (without cross-chain failover or connection caching), and the intersection with `LIDO_CSM_OPERATOR_SCOPES`. It rejects a known Mainnet module address on Hoodi and vice versa. Other networks require a full module address. The standalone Python address helper defaults to Mainnet.
 
 For read-only queries, the client discovers related contracts through getters on the selected `CSModule`.
 
@@ -59,7 +59,7 @@ The Python `rpc_urls` argument takes precedence over `ETH_RPC_URL`. With neither
 
 When an operation encounters a retryable RPC error, the client excludes that endpoint for the current operation, reconnects if another endpoint is available and rebuilds its contract bindings. A replacement endpoint must match the original chain ID. Recognized contract reverts stop the call. Large batch requests can halve their chunk size down to 10 calls when the provider rejects a batch.
 
-The standalone `rewards` command may retry some calculations at `latest` when historical state is unavailable. Claim preparation uses the stricter snapshot rules below.
+The standalone `rewards` command may retry some calculations at `latest` when historical state is unavailable (`allow_latest_fallback=True` by default). Portfolio aggregation (`allow_latest_fallback=False`) and claim preparation never fall back to `latest`.
 
 <a name="uint256_max-rebase-safe-reward-claiming"></a>
 
@@ -72,7 +72,7 @@ Each attempt uses one RPC connection and one numbered block.
 3. Calculate claimable shares and fee splits. A preview stops before transaction encoding. For a requested claim, verify the caller and simulate with `eth_call` at the same block.
 4. Recheck the block hash. On a retryable failure, a new attempt starts from target verification with a fresh snapshot. In single-RPC configurations, transient block drift or reorg errors (`BlockNotFound`, unavailable historical state, or a mid-preparation block hash change) allow at most one same-endpoint full-block rebuild from a fresh `block_number`. No individual claim read falls back to `latest`.
 
-An explicit full claim encodes `UINT256_MAX`, allowing the contract to calculate the available amount at execution, including excess bond. A capped claim specifies an upper bound in the selected asset’s units. A bond-only claim can omit the rewards proof. See [claim intent and units](signing-workflow.md#transaction-intent-in-042) for details.
+An explicit full claim encodes `UINT256_MAX`, allowing the contract to calculate the available amount at execution, including excess bond. A capped claim specifies an upper bound in the selected asset’s units. A bond-only claim can omit the rewards proof. `ledger_verification` surfaces `claim_mode`, `claim_all`, `amount_unit`, `amount_param_wei`, `requested_display`, `estimated_claim_wei`, `estimated_claim_display`, and `amount_basis_note` side by side from the pinned block state so reviewers can distinguish calldata caps from snapshot estimates. See [claim intent and units](signing-workflow.md#transaction-intent-in-042) for details.
 
 A successful simulation describes the state at the observed block. A later block can have a different rewards report, balance or caller configuration.
 

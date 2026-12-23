@@ -1,13 +1,13 @@
 # CSM operator FAQ
 
-Use these read-only checks to investigate delayed deposits, review your bond, and verify who can claim rewards. The examples use [uv](https://docs.astral.sh/uv/guides/tools/) and pin [lido-csm-mcp 0.5.0](https://pypi.org/project/lido-csm-mcp/0.5.0/).
+Use these read-only checks to investigate delayed deposits, review your bond, and verify who can claim rewards. The examples use [uv](https://docs.astral.sh/uv/guides/tools/) and pin [lido-csm-mcp 0.5.1](https://pypi.org/project/lido-csm-mcp/0.5.1/).
 
 ## Do I need a wallet or an AI client?
 
 No. To check the entire `0x02` module, run this command in a terminal.
 
 ```bash
-uvx lido-csm-mcp@0.5.0 --mode read-only --cli queue-diag --module 0x02
+uvx lido-csm-mcp@0.5.1 --mode read-only --cli queue-diag --module 0x02
 ```
 
 Check `chain_id` and `block_number` before reading the result. The default RPC pool connects to Ethereum Mainnet (`1`). If you set `ETH_RPC_URL`, your endpoint selects the network. See [Check Hoodi](#how-do-i-check-hoodi) for a testnet example.
@@ -19,7 +19,7 @@ The RPC provider can see your queries. You can run these commands on a separate 
 Replace `PUBLIC_ADDRESS` with your public Manager or Rewards address. Use the module where you registered.
 
 ```bash
-uvx lido-csm-mcp@0.5.0 --mode read-only --cli find PUBLIC_ADDRESS --module 0x02
+uvx lido-csm-mcp@0.5.1 --mode read-only --cli find PUBLIC_ADDRESS --module 0x02
 ```
 
 1. Check `matches[].node_operator_id` and `matches[].roles`. A proposed address can also match.
@@ -33,11 +33,11 @@ The remaining examples use **operator ID 0**. Replace it with your ID on the sam
 Use the `portfolio` command with your public Manager or Rewards address, or pass explicit `module:id` pairs (up to 20 operators):
 
 ```bash
-uvx lido-csm-mcp@0.5.0 --mode read-only --cli portfolio PUBLIC_ADDRESS --format markdown
-uvx lido-csm-mcp@0.5.0 --mode read-only --cli portfolio --operators 0x01:0,0x02:0 --no-rewards
+uvx lido-csm-mcp@0.5.1 --mode read-only --cli portfolio PUBLIC_ADDRESS --format markdown
+uvx lido-csm-mcp@0.5.1 --mode read-only --cli portfolio --operators 0x01:0,0x02:0 --no-rewards
 ```
 
-- On Mainnet and Hoodi, omitting `--modules` scans both `0x01` and `0x02`.
+- On Mainnet and Hoodi, omitting `--modules` scans both `0x01` and `0x02` at a single locked `(block_number, block_hash)` snapshot (printed at the top of the Markdown/text brief as `Snapshot Block` and `Snapshot Block Hash`), disables `'latest'` fallback for rewards, and rechecks the block hash after all reads to flag reorgs.
 - Shortfalls are summed independently of excess bond on other operators (excess on one operator cannot cover a deficit on another).
 - Locked bond totals are reported in ETH wei (not stETH shares), while claimable rewards report stETH shares/wstETH and ETH/stETH wei side by side.
 - Address discovery matches Manager, Rewards, and proposed addresses only (it does not find operators where the address is solely a `custom_rewards_claimer`). Check `partial_failure`, `totals_complete`, `truncated`, and `discovery.has_more` before relying on totals.
@@ -47,7 +47,7 @@ uvx lido-csm-mcp@0.5.0 --mode read-only --cli portfolio --operators 0x01:0,0x02:
 Include your operator ID to check whether your bond or keys need attention.
 
 ```bash
-uvx lido-csm-mcp@0.5.0 --mode read-only --cli queue-diag 0 --module 0x02
+uvx lido-csm-mcp@0.5.1 --mode read-only --cli queue-diag 0 --module 0x02
 ```
 
 Start with `diagnosis.summary` and `diagnosis.next_steps`. If several conditions apply, use `diagnosis.constraints` to identify where to look.
@@ -82,7 +82,7 @@ The operator bond, Lido's initial 32 ETH deposit, Ethereum activation, and subse
 Check your current balance and requirement first.
 
 ```bash
-uvx lido-csm-mcp@0.5.0 --mode read-only --cli operator 0 --module 0x02
+uvx lido-csm-mcp@0.5.1 --mode read-only --cli operator 0 --module 0x02
 ```
 
 - **Curve ID.** Inspect `bond_curve_id` (also mirrored in `bond_assessment.bond_curve_id` and `bond.curve_id`) to see your active on-chain bond curve ID without extra RPC calls.
@@ -95,7 +95,7 @@ A `null` assessment means the check was inconclusive. If `bond.lock_expiry_avail
 To estimate the additional bond for **three more keys**, run the following command and read `required_additional_bond_wei`.
 
 ```bash
-uvx lido-csm-mcp@0.5.0 --mode read-only --cli bond 0 3 --module 0x02
+uvx lido-csm-mcp@0.5.1 --mode read-only --cli bond 0 3 --module 0x02
 ```
 
 ## Why can my excess bond and claimable amount differ?
@@ -103,7 +103,7 @@ uvx lido-csm-mcp@0.5.0 --mode read-only --cli bond 0 3 --module 0x02
 Excess bond is the difference between your current and required bond. Claimable funds can also reflect unclaimed rewards, a bond shortfall, and fee splits.
 
 ```bash
-uvx lido-csm-mcp@0.5.0 --mode read-only --cli rewards 0 --module 0x02
+uvx lido-csm-mcp@0.5.1 --mode read-only --cli rewards 0 --module 0x02
 ```
 
 Compare `claimable_bond_eth`, `unclaimed_rewards_eth`, and `total_claimable_eth`. Check `bond_deficit_absorbed`, `fee_split_out_shares`, and `warnings` for deductions or incomplete data. Separate queries can observe different blocks.
@@ -135,7 +135,8 @@ Set a Hoodi execution RPC for this command. In Bash or Zsh, run the following.
 
 ```bash
 ETH_RPC_URL=https://ethereum-hoodi-rpc.publicnode.com \
-  uvx lido-csm-mcp@0.5.0 --mode read-only --cli queue-diag --module 0x02
+LIDO_CSM_CHAIN_ID=560048 \
+  uvx lido-csm-mcp@0.5.1 --mode read-only --cli queue-diag --module 0x02
 ```
 
 Verify that `chain_id` is **560048**. In 0.4.2, both aliases resolve on the connected network. Older versions such as 0.4.1 resolve the aliases to Mainnet addresses.
@@ -145,7 +146,7 @@ Verify that `chain_id` is **560048**. In 0.4.2, both aliases resolve on the conn
 | `0x01` | `0x79CEf36D84743222f37765204Bec41E92a93E59d` |
 | `0x02` | `0xbb7dd81FAC80f3Effa10eA8b973c15AE65a4CAf9` |
 
-For an [MCP client](mcp-clients.md#choosing-a-module-in-042), set `ETH_RPC_URL` and `LIDO_CSM_ADDRESS` in the server environment, then restart the server.
+For an [MCP client](mcp-clients.md#choosing-a-module-in-042), set `ETH_RPC_URL`, `LIDO_CSM_ADDRESS`, and update `LIDO_CSM_CHAIN_ID` to `"560048"` (plus update `LIDO_CSM_OPERATOR_SCOPES` to `560048:...` and pass `expected_chain_id=560048` in `full` mode) in the server environment, then restart the server.
 
 ## Can the MCP server sign for me?
 

@@ -21,6 +21,7 @@ if TYPE_CHECKING:
         PINNED_LIDO_LOCATORS,
         format_address_groups,
         parse_allowed_operator_ids,
+        parse_configured_chain_id,
         redact_url,
         resolve_pinned_lido_locator,
         sanitize_external_text,
@@ -51,6 +52,7 @@ __all__ = [
     "redact_url",
     "sanitize_external_text",
     "parse_allowed_operator_ids",
+    "parse_configured_chain_id",
 ]
 
 # Keep CLI help, version and read-only rejection independent of the two SDKs.
@@ -66,6 +68,7 @@ _EXPORTS = {
         "PINNED_LIDO_LOCATORS",
         "format_address_groups",
         "parse_allowed_operator_ids",
+        "parse_configured_chain_id",
         "redact_url",
         "resolve_pinned_lido_locator",
         "sanitize_external_text",

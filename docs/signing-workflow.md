@@ -28,6 +28,7 @@ For MCP, enable full mode, provide `expected_chain_id` and specify the module ex
 The examples use Bash, Mainnet and `0x02`. Replace both placeholders with your public sending address and the operator ID in that module. Check which network your RPC serves before continuing.
 
 ```bash
+export LIDO_CSM_CHAIN_ID=1
 export LIDO_CSM_SENDER='YOUR_PUBLIC_SENDER_ADDRESS'
 OPERATOR_ID='YOUR_OPERATOR_ID'
 export LIDO_CSM_OPERATOR_SCOPES="1:0x02:$OPERATOR_ID"
@@ -59,7 +60,7 @@ Read the JSON from the request you intend to use. Stop if a required field is mi
 2. Require `simulation.caller_source` to be `CONFIGURED`. Compare `simulation.caller`, `unsigned_tx.from` and `ledger_verification.expected_caller` with the sending account. A `ROLE_ONLY` simulation uses a sample role and may override its ETH balance for a top-up. It cannot establish funding.
 3. Match the network and operator to `ledger_verification.chain_id` and `node_operator_id`. Confirm `unsigned_tx.chain_id` and Safe `chainId` agree. Mainnet is `1` and Hoodi is `560048`.
 4. Compare `target_verification.lido_locator`, the module and the target with [Lido’s deployed contracts](https://docs.lido.fi/deployed-contracts/). Match the selector and arguments against the [function reference](../SECURITY.md#function-selectors). Check the transaction value in wei.
-5. For a claim, confirm the sender appears in `unsigned_tx.eligible_callers` and check `recipient` independently. A custom rewards claimer can initiate a payout to the Rewards address. For a handover, check `unsigned_tx.required_caller`.
+5. For a claim, confirm the sender appears in `unsigned_tx.eligible_callers` and check `recipient` independently. A custom rewards claimer can initiate a payout to the Rewards address. Compare `ledger_verification.claim_mode`, `claim_all`, `amount_param_wei`, `estimated_claim_wei`, `estimated_claim_display`, and `amount_basis_note` together so you distinguish the on-chain calldata cap (`UINT256_MAX` for `claim_all=true`) from the pinned-block estimate. For a handover, check `unsigned_tx.required_caller`.
 
 ### Check the claim snapshot and proof
 
@@ -111,5 +112,5 @@ The local CLI and Python builder can return `cast_ledger_command`. MCP always re
 
 1. Use a trusted `ETH_RPC_URL`. Match `--chain` and `--from` with the intended network and selected Ledger account.
 2. Compare every group of `ledger_verification.to_grouped` with the independently verified target address. Check the first four bytes of `unsigned_tx.data` against `ledger_verification.selector`.
-3. Verify the decoded method, operator ID and arguments. For a hex claim, compare the full calldata. Only a top-up should carry `--value`, and its amount must match `value_wei`.
+3. Verify the decoded method, operator ID and arguments. For a claim, compare `ledger_verification.claim_all`, `amount_param_wei`, and `estimated_claim_display` alongside the full calldata. Only a top-up should carry `--value`, and its amount must match `value_wei`.
 4. Verify the details displayed on the device. The host summary cannot guarantee device decoding. Reject any request you cannot verify independently.

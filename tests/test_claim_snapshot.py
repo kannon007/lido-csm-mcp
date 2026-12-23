@@ -33,6 +33,7 @@ def _selector(signature: str) -> bytes:
 _CSM, _ROUTER, _STETH, _REWARD = map(_address, (1, 2, 3, 4))
 _FEES = "getFeesToDistribute(uint256,uint256,bytes32[])"
 _CLAIM = "claimRewardsStETH(uint256,uint256,uint256,bytes32[])"
+_CLAIM_WSTETH = "claimRewardsWstETH(uint256,uint256,uint256,bytes32[])"
 _CLAIM_UNSTETH = "claimRewardsUnstETH(uint256,uint256,uint256,bytes32[])"
 
 
@@ -44,12 +45,16 @@ class _Report:
         unavailable: bool = False,
         reorg: bool = False,
         shares: int | None = None,
+        share_rate_num: int = 1,
+        share_rate_den: int = 1,
         transient_null_block_once: bool = False,
         transient_reorg_once: bool = False,
         always_reorg: bool = False,
     ):
         self.block = block
         self.shares = block if shares is None else shares
+        self.share_rate_num = share_rate_num
+        self.share_rate_den = share_rate_den
         self.accounting = _address(block + 1)
         self.distributor = _address(block + 2)
         self.tree = build_oz_standard_v1_tree([(0, self.shares), (1, 1)])
@@ -118,6 +123,7 @@ class _Report:
                 ("getCustomRewardsClaimer(uint256)", addr, [ZERO_ADDRESS]),
                 ("depositETH(uint256)", [], []),
                 (_CLAIM, [], []),
+                (_CLAIM_WSTETH, uint, [self.shares]),
                 (_CLAIM_UNSTETH, uint, [42]),
             ],
         }
@@ -130,11 +136,15 @@ class _Report:
                 ["(bool,bytes)[]"],
                 [[(True, self._eth_call(target, payload, tag)) for target, _, payload in subcalls]],
             )
-        if to.lower() == _STETH.lower() and data[:4] in (
-            _selector("getPooledEthByShares(uint256)"),
-            _selector("getSharesByPooledEth(uint256)"),
-        ):
-            return data[4:]
+        if to.lower() == _STETH.lower():
+            if data[:4] == _selector("getPooledEthByShares(uint256)"):
+                shares_in = int(decode(["uint256"], data[4:])[0])
+                wei_out = (shares_in * self.share_rate_num) // self.share_rate_den
+                return encode(["uint256"], [wei_out])
+            if data[:4] == _selector("getSharesByPooledEth(uint256)"):
+                wei_in = int(decode(["uint256"], data[4:])[0])
+                shares_out = (wei_in * self.share_rate_den) // self.share_rate_num
+                return encode(["uint256"], [shares_out])
         if self.unavailable and data[:4] == _selector(_FEES) and tag != "latest":
             raise ValueError("missing trie node")
         address = Web3.to_checksum_address(to)
@@ -420,3 +430,130 @@ def test_h14_mcp_claim_all_strict_bool_matrix_and_single_rpc_transient_retry(
         with pytest.raises(RuntimeError, match="Claim snapshot block changed"):
             CSMOpsBuilder(client).prepare_claim_rewards_tx(0, amount="0.1", asset="unsteth")
         assert stuck_report.header_queries == 4
+
+
+def test_claim_ledger_verification_6_matrix_and_non_claim_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lido_csm_mcp.abi import UINT256_MAX, wei_to_eth_str
+    from lido_csm_mcp.ops_builder import _build_ledger_verification, compute_safe_batch_checksum
+
+    # Core key protection on _build_ledger_verification extra_fields
+    with pytest.raises(ValueError, match="cannot overwrite"):
+        _build_ledger_verification(
+            chain_id=_CHAIN_ID,
+            block_number=20,
+            node_operator_id=0,
+            to=_CSM,
+            data_hex="0x5358fbda" + "00" * 32,
+            value_wei=0,
+            function_signature="depositETH(uint256)",
+            extra_fields={"to": _ROUTER},
+        )
+
+    # 1.2x stETH rate (num=12, den=10) so wstETH != stETH and unstETH share round-trip rounds
+    shares = 10**18  # 1.0 wstETH -> 1.2 stETH
+    report = _Report(20, shares=shares, share_rate_num=12, share_rate_den=10)
+    # Add proposeNodeOperatorManagerAddressChange handler to test non-claim handover isolation
+    report._responses[_CSM].append(
+        ("proposeNodeOperatorManagerAddressChange(uint256,address)", [], [])
+    )
+    clear_ipfs_cache()
+    monkeypatch.delenv("LIDO_CSM_SENDER", raising=False)
+    monkeypatch.delenv("LIDO_CSM_OPERATOR_SCOPES", raising=False)
+    monkeypatch.delenv("LIDO_CSM_CHAIN_ID", raising=False)
+
+    claim_only_keys = {
+        "claim_mode",
+        "claim_all",
+        "amount_unit",
+        "amount_param_wei",
+        "requested_display",
+        "estimated_claim_wei",
+        "estimated_claim_display",
+        "amount_basis_note",
+    }
+
+    with start_local_http_server(report.handler()) as (url, _):
+        monkeypatch.setenv("IPFS_GATEWAY_URL", f"{url}/ipfs/{{cid}}")
+        client = CSMClient(rpc_urls=[url], csm_address=_CSM)
+        builder = CSMOpsBuilder(client)
+
+        # 6-combination matrix: {steth, wsteth, unsteth} x {full, partial}
+        for asset in ("steth", "wsteth", "unsteth"):
+            expected_unit = "wsteth" if asset == "wsteth" else "steth"
+            display_unit = "wstETH" if asset == "wsteth" else "stETH"
+            amount_input_name = "wstETHAmount" if asset == "wsteth" else "stETHAmount"
+
+            # Full claim (claim_all=True)
+            res_full = builder.prepare_claim_rewards_tx(0, asset=asset, claim_all=True)
+            lv_full = res_full["ledger_verification"]
+            assert claim_only_keys.issubset(lv_full.keys())
+            assert lv_full["claim_mode"] == "full_max_uint256"
+            assert lv_full["claim_all"] is True and type(lv_full["claim_all"]) is bool
+            assert lv_full["amount_unit"] == expected_unit
+            assert lv_full["amount_param_wei"] == str(UINT256_MAX)
+            assert lv_full["requested_display"] == res_full["requested_display"]
+            expected_full_est = shares if asset == "wsteth" else (shares * 12) // 10
+            assert lv_full["estimated_claim_wei"] == str(expected_full_est)
+            assert (
+                lv_full["estimated_claim_display"]
+                == f"{wei_to_eth_str(expected_full_est)} {display_unit}"
+            )
+            assert "UINT256_MAX" in lv_full["amount_basis_note"]
+            assert "block 20" in lv_full["amount_basis_note"]
+
+            # Verify calldata 2nd param & Safe JSON parity
+            raw_cd = bytes.fromhex(res_full["unsigned_tx"]["data"][2:])
+            _, dec_amt, _, _ = decode(["uint256", "uint256", "uint256", "bytes32[]"], raw_cd[4:])
+            assert str(dec_amt) == lv_full["amount_param_wei"] == str(UINT256_MAX)
+            safe_full = res_full["safe_tx_builder_json"]
+            assert safe_full["meta"]["checksum"] == compute_safe_batch_checksum(safe_full)
+            assert (
+                safe_full["transactions"][0]["contractInputsValues"][amount_input_name]
+                == lv_full["amount_param_wei"]
+            )
+
+            # Partial claim (non-divisible by 12 wei -> tests unsteth share round-trip rounding!)
+            partial_str = "0.000000000000000125"  # 125 wei (>= 100 wei WQ min)
+            res_part = builder.prepare_claim_rewards_tx(0, amount=partial_str, asset=asset)
+            lv_part = res_part["ledger_verification"]
+            assert claim_only_keys.issubset(lv_part.keys())
+            assert lv_part["claim_mode"] == "partial"
+            assert lv_part["claim_all"] is False and type(lv_part["claim_all"]) is bool
+            assert lv_part["amount_unit"] == expected_unit
+            assert lv_part["amount_param_wei"] == "125"
+            assert lv_part["requested_display"] == res_part["requested_display"]
+            # For unsteth: floor(125 * 10 / 12) = 104 shares -> floor(104 * 12 / 10) = 124 wei
+            # Must NOT read simulation["return_data"] (42 for unsteth, empty for steth)!
+            expected_part_est = 124 if asset == "unsteth" else 125
+            assert lv_part["estimated_claim_wei"] == str(expected_part_est)
+            assert (
+                lv_part["estimated_claim_display"]
+                == f"{wei_to_eth_str(expected_part_est)} {display_unit}"
+            )
+            assert display_unit in lv_part["amount_basis_note"]
+            assert "block 20" in lv_part["amount_basis_note"]
+
+            raw_cd_p = bytes.fromhex(res_part["unsigned_tx"]["data"][2:])
+            _, dec_amt_p, _, _ = decode(
+                ["uint256", "uint256", "uint256", "bytes32[]"], raw_cd_p[4:]
+            )
+            assert str(dec_amt_p) == lv_part["amount_param_wei"] == "125"
+            safe_part = res_part["safe_tx_builder_json"]
+            assert safe_part["meta"]["checksum"] == compute_safe_batch_checksum(safe_part)
+            assert (
+                safe_part["transactions"][0]["contractInputsValues"][amount_input_name]
+                == lv_part["amount_param_wei"]
+            )
+
+        # Non-claim tx builders must have ZERO claim fields in ledger_verification
+        topup = builder.prepare_bond_topup_tx(0, amount_eth="0.01")
+        assert topup["executable"] is True
+        assert claim_only_keys.isdisjoint(topup["ledger_verification"].keys())
+
+        handover = builder.prepare_address_handover_tx(
+            0, role="manager", action="propose", proposed_address=_address(9)
+        )
+        assert handover["executable"] is True
+        assert claim_only_keys.isdisjoint(handover["ledger_verification"].keys())
